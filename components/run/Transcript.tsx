@@ -7,9 +7,11 @@
 // Follows the newest round while the run streams unless the user picked
 // an earlier round. Round blocks carry `id="round-{n}"`; response cards
 // carry `r{n}-{participantId}` so the Brief can jump to them.
+// A Red team attack round reads attack first, then the replies.
 
 import { useEffect, useMemo, type ReactNode } from "react";
 import { History } from "lucide-react";
+import { pickAttackerIndex } from "@/lib/red-team";
 import { useArenaStore } from "@/lib/store";
 import type { ConsensusRound, Participant } from "@/lib/types";
 import { roundTypeLabel } from "@/lib/score-label";
@@ -41,6 +43,7 @@ export default function Transcript({ nav: external }: TranscriptProps) {
   const currentRound = useArenaStore((s) => s.currentRound);
   const roundsCompleted = useArenaStore((s) => s.roundsCompleted);
   const activeStreams = useArenaStore((s) => s.activeStreams);
+  const redTeam = useArenaStore((s) => (s.runOptions ?? s.options).engine === "adversarial");
 
   const completed = useMemo(
     () =>
@@ -72,6 +75,16 @@ export default function Transcript({ nav: external }: TranscriptProps) {
   const pickRound = (n: number) =>
     // Picking the live round again resumes auto-follow.
     nav.selectRound(isRunning && n === latest ? null : n);
+
+  /** The panel in reading order for `round`: in a Red team attack round the attacker leads. */
+  const seatsFor = (round: ConsensusRound): Participant[] => {
+    if (!redTeam || round.type !== "counterarguments") return participants;
+    const attackerId =
+      round.responses.find((r) => r.role === "attacker")?.participantId ??
+      participants[pickAttackerIndex(round.number, participants.length)]?.id;
+    const attacker = participants.find((p) => p.id === attackerId);
+    return attacker ? [attacker, ...participants.filter((p) => p !== attacker)] : participants;
+  };
 
   const renderSeat = (p: Participant, round: ConsensusRound, roundLabel?: string) => {
     const response = round.responses.find((r) => r.participantId === p.id);
@@ -180,7 +193,7 @@ export default function Transcript({ nav: external }: TranscriptProps) {
                     <Badge tone="accent">In progress</Badge>
                   ) : null}
                 </div>
-                {participants.map((p) => renderSeat(p, active))}
+                {seatsFor(active).map((p) => renderSeat(p, active))}
               </div>
             )
           )}

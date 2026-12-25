@@ -113,7 +113,7 @@ const ENGINE_LABELS: Record<EngineType, { name: string; short: string; descripti
     name: "Red team",
     short: "Red team",
     description:
-      "A rotating attacker tries to break each position before the final synthesis. Best for stress-testing a plan.",
+      "A rotating attacker quotes and attacks one claim of every other seat; targets concede or rebut and the rest rule. Best for stress-testing a plan.",
   },
 };
 

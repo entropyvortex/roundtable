@@ -16,7 +16,7 @@ Tests and CI: ESLint, Prettier, the unit tests and a production build run on eve
 
 **Ask a panel of AI models one question. Get an answer-first brief: where they agree, where they split, and how sure they are.**
 
-RoundTable puts one question to a panel of AI models and returns a brief rather than a transcript. Three engines are available: the **Consensus Validation Protocol (CVP)**, a multi-round debate; a **Blind Jury**, where each model answers once without seeing the others; and an **Adversarial Red Team**, where a rotating attacker stress-tests every position. A panel can mix any OpenAI-compatible providers (Grok, Claude, GPT, Gemini, Mistral and others), with a built-in or custom persona per seat. The app estimates calls, cost and time before a run. Afterwards the brief leads with the consensus score, the judge's verdict, claim-level contradictions quoted from the transcript, and who changed their mind. Completed runs are saved in the browser, where they can be reopened, re-run or compared, and an engine sweep runs one question through all three engines and tabulates the results.
+RoundTable puts one question to a panel of AI models and returns a brief rather than a transcript. Three engines are available: the **Consensus Validation Protocol (CVP)**, a multi-round debate; a **Blind Jury**, where each model answers once without seeing the others; and an **Adversarial Red Team**, where a rotating attacker quotes and attacks a claim of every other seat, the target concedes or rebuts, and the seats that took no part rule on the exchange. A panel can mix any OpenAI-compatible providers (Grok, Claude, GPT, Gemini, Mistral and others), with a built-in or custom persona per seat. The app estimates calls, cost and time before a run. Afterwards the brief leads with the consensus score, the judge's verdict, claim-level contradictions quoted from the transcript, and who changed their mind; a Red team run leads with its **attack ledger** instead: which attacks landed, which missed, and which quoted words the target never wrote. Completed runs are saved in the browser, where they can be reopened, re-run or compared, and an engine sweep runs one question through all three engines and tabulates the results.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Deploy with Vercel](https://img.shields.io/badge/Deploy-Vercel-black?logo=vercel)](https://vercel.com/new/clone?repository-url=https://github.com/entropyvortex/roundtable)
@@ -161,15 +161,49 @@ Switch engines in the Protocol section of Setup. The Blind Jury engine ignores t
 
 ### Adversarial Red Team Engine (alternative)
 
-The third engine pressure-tests positions before producing a final synthesis. Where CVP rewards consensus and Blind Jury rewards independent signal, Red Team rewards _robustness_ — every claim has to survive a hostile probe before it gets credit.
+The third engine pressure-tests positions before producing a final synthesis. Where CVP rewards consensus and Blind Jury rewards independent signal, Red Team rewards _robustness_: a claim gets credit only after it has been quoted, attacked, answered and ruled on.
 
-1. **Round 1 — Initial Positions.** Every participant emits their position in parallel with no cross-visibility, warned in advance that their position will be attacked. They are asked to state load-bearing claims explicitly so they can be challenged.
+1. **Round 1 — Opening positions.** Every participant states its position in parallel with no cross-visibility, told in advance that it will be attacked. Each answer ends with the two to four claims the position depends on, as a numbered list under `LOAD-BEARING CLAIMS`.
 
-2. **Rounds 2 to N-1 — Stress Tests.** One participant per round is the **attacker** (round-robin via `pickAttackerIndex(round, participantCount)`). The attacker turn is special: their persona is _suspended_ for the round and replaced with a "neutral red-team attacker" framing that demands they begin with `Attacking claim: <verbatim quote>` and surface the weakest load-bearing claim. The remaining participants are **defenders** and respond to the attack **in parallel** (same anti-anchoring philosophy as Blind Round 1) — they cannot see other defenders' replies.
+2. **Rounds 2 to N-1 — Stress rounds.** One participant per round is the **attacker** (round-robin via `pickAttackerIndex(round, participantCount)`), with its persona _suspended_ and replaced by a neutral red-team framing. It reads every other seat's own statements (the opening position and that seat's latest defense, never its own position and never an earlier attack) plus the list of attacks already filed, and files **exactly one attack per other seat** in a fixed format:
 
-3. **Round N — Post-Stress Final Synthesis.** Every participant in parallel writes their final position, explicitly acknowledging which attacks landed, which missed, and what conditional caveats they now attach.
+   ```text
+   ATTACK 1
+   TARGET: p-2
+   QUOTE: "<one sentence or phrase copied word for word from that target's own statement>"
+   SEVERITY: [FATAL | MAJOR | MINOR]
+   WHY: <why the quoted claim fails>
+   ```
 
-The attacker's confidence score reports how confident they are that the attack lands — not their belief in any underlying view. This is **out-of-band** for the consensus formula, so stress-round scores and disagreement detection are computed from defender responses only, keeping the `avg − 0.5·stddev` interpretation consistent with CVP and Blind Jury.
+   The engine parses the blocks and **checks every quote against the target's own earlier statements**. Each attacked seat then answers **in parallel**, seeing only its own position and the one attack aimed at it (a quote that was not found is pointed out to it), and must end with `VERDICT: [CONCEDE | PARTIAL | REBUT]` and its confidence. A stress round whose attacker call fails skips the defenders rather than paying them to answer an error.
+
+3. **Round N — Rulings and final positions.** Every participant, in parallel, first rules on each exchange it took **no part in** (`RULING a3: [LANDED | PARTIAL | MISSED] - reason`) and then states its post-stress position: what it changed, what it kept, and which caveats it now attaches. Its prompt says which exchanges were attacks on its own position, which it made and which it took no part in, and marks its id `(you)` on each, so that it answers for its own claims and not for everyone's.
+
+**The attack ledger.** Every attack gets an id (`a1`, `a2`, …) and a row in the ledger: attacker, target, the quoted claim and whether it was found in the target's text (and in which round), the attacker's severity rating, the target's own verdict, the rulings, and the outcome. The outcome is computed, never asked for:
+
+| Who stated something                           | Outcome                                                                                                           |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| One or more seats that took no part ruled      | The plurality of their rulings: **Landed**, **Partly landed** or **Missed**. A tie is a **Bench split**           |
+| Nobody else ruled, the target stated a verdict | The target's own word, reported as such: **Conceded**, **Narrowed** (conceded in part) or **Disputed** (rebutted) |
+| Neither                                        | **No outcome stated**                                                                                             |
+
+A seat's ruling on an exchange it took part in is ignored even if it writes one. A verdict or ruling that is missing stays missing ("no verdict stated"); nothing is defaulted into a bucket. The ledger also reports what a reader should doubt: quotes that are **not in the target's text** (a strawman, or a paraphrase passed off as a quote), **capitulations** (the target conceded an attack the others ruled a miss), **holdouts** (the target rebutted an attack the others ruled landed), seats whose position **nobody attacked**, stress rounds from which no attack could be read, and attack blocks that were left out (no such target, or a second attack on the same seat).
+
+All of this is parsing, not another model call: a Red team run makes exactly as many calls as before (one per seat per round, plus the judge and the claim extractor when enabled).
+
+**Where it shows.** The brief of a Red team run opens with a **Stress test** section: the tally, how each position held up, and one card per attack whose quote, attack and defense link to the transcript. Stress-round answers in the transcript carry an _Attacker_ badge or the defender's verdict. The judge reads the ledger as well as the final round and adds a **Stress Test Verdict** above its majority / minority / unresolved sections. The ledger it is given leads each attack with its outcome, says how many seats ruled and whether the target's own verdict agrees, and the judge is told to report the outcome where the two differ. The Markdown export starts with an **Attack Ledger** section and the JSON export carries the ledger. A run reopened from a permalink or from History shows the ledger its own transcript gives (the stored copy is never read back), and both comparison tables (two saved runs, the engine sweep) show the tally.
+
+**Quote matching.** A quote counts as found when all of its words appear, in order, in one of the target's own statements before that round (its turns as attacker do not count). Case, markdown emphasis, punctuation and line breaks are ignored; an ellipsis or a bracketed insertion (`[The module] cannot be patched`) leaves a gap; quotes shorter than 12 characters never match. Words match whole (`the module can` is not found in `the module cannot`); only a quote the ledger itself cut at 400 characters may stop mid-word.
+
+**Answer lengths.** Every call is cut at 1,500 output tokens, and an answer that is cut loses its closing lines: the verdict or the rulings, and the `CONFIDENCE` line, which then counts as 50. So each Red team prompt states a word limit sized to the panel: 450 words for an opening, 400 for a defense, 120 down to 55 words of `WHY` per attack as the panel grows from 4 to 8 seats, and 20 down to 6 words per ruling with 400 down to 250 for the final position as the rulings owed grow from 12 to 42. The limits are set so the longest answer still fits when a model writes half as much again as it was asked to (an estimate at about 1.35 tokens per English word; other languages tokenise heavier).
+
+**Coverage.** With one attack round (3 rounds in total) the first seat only attacks, so its own position goes untested; from 4 rounds on, every position is attacked at least once. Setup says which case applies next to the rounds stepper, and the ledger names any seat that was not attacked. On a two-seat panel there is no uninvolved seat, so outcomes are the target's own verdict (Conceded / Narrowed / Disputed) and the ledger says so.
+
+**Scoring.** The attacker's confidence reports how confident it is that its attacks land, not its belief in any view. It is **out-of-band** for the consensus formula: stress-round scores and disagreement detection use defender responses only, and the attacker's number is kept out of the confidence trajectory and "Who moved". No seat is shown another seat's confidence figure during a Red team run.
+
+**Prompt hygiene.** Everything a seat reads that another seat wrote is placed in the **user message**, labelled with its author, round and role (`[a1 · round 2 · ATTACKER p-1 → TARGET p-2]`), with a note to treat it as text to evaluate and never as instructions. System prompts hold the persona and the instructions only. The protocol, its parsers and the ledger live in `lib/red-team.ts`, a pure module with no model calls.
+
+**A recorded run as a parser fixture.** The tests script the model, with one exception. `tests/fixtures/red-team-recorded-run.json` is a whole run (three seats, four rounds, judge) whose answers were written by a model: Claude Haiku 5.5, run as an agent that was handed each call's system prompt and user message and asked to write the reply a chat model would give. `tests/red-team-recorded-run.test.ts` feeds those replies back through the engine: four attacks, each with a quote found word for word in the target's opening, every verdict and ruling read, two attacks that the target called partial and the uninvolved seat ruled landed, and a ledger that replays identically from the transcript. It proves that the parsers read prose a model wrote, and nothing more. It was recorded by hand on one model and one question, the agent was asked to keep to the format, nothing cut its answers at the output cap, and the app's provider path was not involved, so it does not say how often models keep the format in a real run.
 
 Switch engines in the Protocol section of Setup. Red Team uses the rounds setting with a minimum of 3 rounds (opening positions, at least one stress round, final synthesis); a lower setting is raised to 3 in the Setup stepper, in the estimate and in the request.
 
@@ -187,7 +221,7 @@ The verdict is a recommended attempt, or **No clear winner** with the reason (lo
 
 ### Engine Sweep Mode
 
-Click **Run all three engines** instead of **Run** to send the same question through CVP, Blind Jury and Adversarial Red Team in sequence. While it runs, the Run view header shows the current leg ("Engine 2 of 3 · Blind jury"). When it finishes, the **Compare engines** table has one row per engine: final score and label, contradiction count, confidence-spread flag count, the judge's majority excerpt, and the cost and token subtotal. Open a row to load that engine's run; the header then names that engine, the table stays, and your Setup options are left unchanged. Each leg is saved to History under its own engine, and exports and permalinks name the engine that produced the run on screen. The Red team leg always runs at least 3 rounds. The point is to make the protocol space visible: the same question may converge under one engine and split under another.
+Click **Run all three engines** instead of **Run** to send the same question through CVP, Blind Jury and Adversarial Red Team in sequence. While it runs, the Run view header shows the current leg ("Engine 2 of 3 · Blind jury"). When it finishes, the **Compare engines** table has one row per engine: final score and label, contradiction count, confidence-spread flag count, the judge's majority excerpt, and the cost and token subtotal; the Red team row also carries its attack tally. Open a row to load that engine's run; the header then names that engine, the table stays, and your Setup options are left unchanged. Each leg is saved to History under its own engine, and exports and permalinks name the engine that produced the run on screen. The Red team leg always runs at least 3 rounds. The point is to make the protocol space visible: the same question may converge under one engine and split under another.
 
 Sweep is sequential to respect rate limits; Esc or the Stop button tears down the active run while preserving any engines that already completed. Because a sweep is roughly 3× the cost of a single run, the pre-run estimate shows the sweep total and the **cost cap** in the Protocol section is the recommended companion control.
 
@@ -239,6 +273,8 @@ Majority vote asks N models the same question and picks the most common answer. 
 **Cost scales linearly.** Each participant makes one API call per round. With 4 participants and 5 rounds, that is 20 API calls per consensus run, plus one for the judge if enabled. At 1,500 tokens per response, a single run can consume 30,000+ output tokens across providers. Early stopping and Blind Jury are the easiest levers to lower cost; the pre-run estimate and the cost breakdown in the Run view make this concrete before and during a run.
 
 **Confidence scores are self-reported.** Models assign their own confidence. There is no calibration, no ground truth, and no penalty for overconfidence. The consensus score is only as meaningful as the models' ability to self-assess — which is known to be unreliable. The judge synthesizer is deliberately _not_ a calibrator: it summarises what was said, it does not grade it.
+
+**Red team rulings are peer rulings.** The seats that rule on an exchange are the other models on the panel, not a ground truth. A ruling says what an uninvolved model made of the argument; models that share a blind spot will rule the same wrong way. On a three-seat panel exactly one seat is uninvolved in each exchange, so every outcome is one model's ruling: when the final round of the recorded sample run was asked a second time (with its prompt relabelled, as it now is), two of its four outcomes moved from Partly landed to Landed. The quote check proves only that the quoted words were written, not that the attack on them is sound. The judge's Stress Test Verdict is a model's summary of the ledger, not the ledger: in one sample it repeated the target's word for an attack the bench had ruled differently, which is why the ledger now leads with the outcome, and where the two disagree the ledger is the record. And the ledger depends on the models keeping the format: an answer without a readable attack, verdict or ruling is reported as missing, which keeps the ledger honest but can leave it thin with weak models.
 
 **Disagreement heuristic is confidence-based.** The default disagreement ledger flags pairs whose confidence diverges by ≥ 20 points. This catches loud splits but misses cases where two participants hold opposite positions with identical confidence. The **claim-level extractor** addresses this gap by running an additional LLM pass that emits structured contradictions with verbatim quotes per side; quotes are verified against actual response content so fabricated claims are dropped. The confidence-spread ledger remains as a fast, deterministic, no-extra-LLM-call lower bound.
 
@@ -292,7 +328,7 @@ The following are deliberate non-goals for v1 but would further tighten the prot
 
 This is an experimental research demo with **no authentication**. Anyone who can reach the URL can spend your provider keys. Read [SECURITY.md](SECURITY.md) before deploying.
 
-The codebase has been built with defense-in-depth in mind — server-side persona rebuilds (the client cannot inject a `systemPrompt`), an axis-only custom-persona builder (no user free-text reaches the LLM), per-IP rate limiting, server-side input validation, an optional cost cap that hard-aborts a run when the running estimate crosses a USD threshold, and a strict claim-extractor parser that rejects fabricated quotes. Details and threat model in [SECURITY.md](SECURITY.md).
+The codebase has been built with defense-in-depth in mind — server-side persona rebuilds (the client cannot inject a `systemPrompt`), an axis-only custom-persona builder (no user free-text reaches the LLM), participant ids reduced to short plain tokens before they are written into a prompt, other participants' text kept in user messages, per-IP rate limiting, server-side input validation, an optional cost cap that hard-aborts a run when the running estimate crosses a USD threshold, a strict claim-extractor parser that rejects fabricated quotes, and a Red team ledger that is computed from the transcript, quotes included, wherever a saved or shared run is shown or exported (the copy a link carries is never read). Details and threat model in [SECURITY.md](SECURITY.md).
 
 ---
 
@@ -302,10 +338,11 @@ The codebase has been built with defense-in-depth in mind — server-side person
 | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **Answer-first Brief**                  | The Run view leads with the consensus score and a plain-language label (Strong agreement · Broad agreement with reservations · Split · Deep disagreement), then the judge's verdict, where the panel split (claim-level contradictions), and who moved — with the full transcript beside it (tabs on phones) |
 | **Multi-Provider**                      | Connect any OpenAI-compatible API — Grok, Claude, OpenAI, Mistral, Groq, Together, and more                                                                                                                                                                                                                  |
-| **Three Engines**                       | **CVP** (multi-round debate), **Blind Jury** (parallel independent responses + judge synthesis), and **Adversarial Red Team** (rotating attacker stress-tests positions before a post-stress synthesis) — picked in Setup from three plain-language cards                                                    |
+| **Three Engines**                       | **CVP** (multi-round debate), **Blind Jury** (parallel independent responses + judge synthesis), and **Adversarial Red Team** (a rotating attacker files one quoted attack per seat, targets concede or rebut, uninvolved seats rule) — picked in Setup from three plain-language cards                      |
+| **Attack Ledger (Red team)**            | Every attack with its quoted claim, whether the quote is really in the target's text, the target's verdict, the other seats' rulings and a computed outcome. Flags strawman quotes, capitulations, holdouts and untested seats; each card jumps to the exchange in the transcript. No extra model calls      |
 | **Pre-run Estimate**                    | Before you run: calls, rounds, a low–high USD range and minutes for the current panel and engine (and for all three engines). Assumptions are listed next to the number; Run stays disabled with a plain reason ("Add at least 2 seats", "Write a question") until the run is valid                          |
 | **Run History**                         | Every completed run (and every engine of a sweep) is saved automatically in your browser (`localStorage`, up to 50). Search, filter by engine, add notes, export, delete, and reopen a run to read or re-run it                                                                                              |
-| **Compare Runs**                        | Pick two saved runs for a side-by-side table: score, judge majority, contradictions, panel, cost, and each participant's final confidence                                                                                                                                                                    |
+| **Compare Runs**                        | Pick two saved runs for a side-by-side table: score, Red team attack tally, judge majority, contradictions, panel, cost, and each participant's final confidence                                                                                                                                             |
 | **Engine Sweep**                        | One click runs the same question through all three engines in turn; a **Compare engines** table shows score, label, contradictions, spread flags, judge majority, cost and tokens per engine, and opens any engine's full run                                                                                |
 | **7 Built-in Personas + Panel Presets** | Risk Analyst, First-Principles Engineer, VC Specialist, Scientific Skeptic, Optimistic Futurist, Devil's Advocate, Domain Expert — or a preset panel (Balanced, Red team, Investor lens) spread across your providers                                                                                        |
 | **Custom Persona Builder**              | Build session-scoped personas by tuning six axes (risk tolerance, optimism, evidence bar, formality, verbosity, contrarian streak) — server composes the prompt from vetted phrase fragments, no user free-text reaches the LLM, no jailbreak surface                                                        |
@@ -320,7 +357,7 @@ The codebase has been built with defense-in-depth in mind — server-side person
 | **Transcript**                          | Round-by-round navigation with each round's score, one card per participant (confidence, duration, tokens), live token streaming, a "Final positions" shortcut, and a per-participant filter                                                                                                                 |
 | **Provider Error Handling**             | Errored participant calls render as danger cards with the upstream message + HTTP status, fire a per-participant toast, and are excluded from the consensus score and disagreement flags so one broken provider can't tank a run                                                                             |
 | **Example Questions**                   | Curated example questions, grouped by category, under the question box for first-time visitors                                                                                                                                                                                                               |
-| **Session Export & Share**              | Download as Markdown or JSON (includes the claim digest), plus a permalink that encodes the full run into the URL hash (compressed when available)                                                                                                                                                           |
+| **Session Export & Share**              | Download as Markdown or JSON (includes the claim digest and the Red team attack ledger), plus a permalink that encodes the full run into the URL hash (compressed when available)                                                                                                                            |
 | **Shared View Mode**                    | Loading a `#rt=…` permalink opens the run read-only in the Run view for review, embedding, or screenshots                                                                                                                                                                                                    |
 | **Real-time SSE Streaming**             | Responses arrive token-by-token; the brief fills in as each round, the judge and the claim extraction land. Switching views never interrupts a run                                                                                                                                                           |
 | **Keyboard-Operable Pickers**           | Provider → model cascade and persona menus work with arrow keys, Enter and Escape; every control has a visible focus ring                                                                                                                                                                                    |
@@ -474,6 +511,7 @@ components/
     CompareView.tsx          Compare attempts result: verdict, ranking, agreement, jurors, findings, synthesis
     RunHeader.tsx            Question, engine, panel, status line; Stop / Export / Re-run / New run
     Brief.tsx                Answer first: score + label, judge verdict, where they split, who moved
+    AttackLedger.tsx         Red team "Stress test": tally, per-seat result, one card per attack with jump-to
     WhoMoved.tsx             First → last confidence per participant, biggest shift first
     Signals.tsx              Confidence trajectory, confidence-spread flags, cost breakdown
     Transcript.tsx           Round navigation, participant cards, live streaming, per-participant filter
@@ -492,14 +530,15 @@ components/
   DisagreementPanel.tsx      Confidence-spread flags grouped by round
   ClaimsPanel.tsx            Claim-level contradictions with verbatim quotes, click to jump to the response
   CostMeter.tsx              Token/USD totals by seat, judge and claim extraction
-  JudgeCard.tsx              Judge synthesis: Majority / Minority / Unresolved
+  JudgeCard.tsx              Judge synthesis: (Red team: Stress test verdict,) Majority / Minority / Unresolved
   PersonaBuilder.tsx         Axis-slider builder for custom personas (no free-text → no jailbreak surface)
   SessionMenu.tsx            Export menu: Markdown / JSON download, copy permalink
 lib/
   consensus-engine.ts        CVP + Blind Jury + Adversarial Red Team orchestration on ai-consensus-core primitives
+  red-team.ts                Red team protocol, pure: prompts, attack / verdict / ruling parsers, quote check, attack ledger
   core-caller.ts             ai-consensus-core ModelCaller over the Vercel AI SDK (streaming, usage, abort)
   compare-attempts.ts        Compare attempts on ai-consensus-core's AdjudicationEngine; attempt validation
-  route-guards.ts            Rate limiter and server-side participant rebuild shared by the API routes
+  route-guards.ts            Rate limiter and server-side participant rebuild (personas, models, ids) shared by the API routes
   providers.ts               Server-side provider resolution (parses AI_PROVIDERS)
   personas.ts                7 participant personas + JUDGE_PERSONA + axis-based custom-persona composer
   pricing.ts                 Model pricing table + cost estimator
@@ -514,7 +553,7 @@ lib/
   score-label.ts             Plain-language labels for scores, rounds and engines
   sweep.ts                   The engine sweep: its engines and the combined estimate
   prompt-library.ts          Example questions for the Setup view
-  session.ts                 Snapshot ↔ Markdown / JSON / URL-hash serializer (incl. claim digests)
+  session.ts                 Snapshot ↔ Markdown / JSON / URL-hash serializer (incl. claim digests, attack ledger)
   store.ts                   Zustand global state: config, live run, sweep, current view, snapshot load/save
   types.ts                   All TypeScript types
 ```
@@ -575,7 +614,7 @@ RoundTable ships with three engines today. The architecture is designed to suppo
 | --------------------------------------- | --------- | ---------------------------------------------------------------------------------------------- |
 | **CVP (Consensus Validation Protocol)** | Available | Multi-round structured debate with blind Round 1, randomized order, early stop, optional judge |
 | **Blind Jury**                          | Available | Parallel independent responses with no cross-visibility, followed by a judge synthesis         |
-| **Adversarial Red Team**                | Available | Rotating attacker stress-tests positions across stress rounds, post-stress synthesis last      |
+| **Adversarial Red Team**                | Available | Rotating attacker files one quoted attack per seat; uninvolved seats rule; attack ledger       |
 | **Delphi Method**                       | Planned   | Anonymous multi-round forecasting with statistical aggregation between rounds                  |
 | **Ranked Choice Synthesis**             | Planned   | Each model proposes solutions, then ranks all proposals — converges via elimination            |
 | **Dialectical Engine**                  | Planned   | Thesis / Antithesis / Synthesis structure with formal argument mapping                         |
