@@ -191,6 +191,30 @@ describe("session — Red team export", () => {
     expect(md).not.toMatch(/^CONFIDENCE: \d+$/m);
   });
 
+  it("says so when a stress round closed without a call, and not when it was cut short", () => {
+    const empty = {
+      number: 2,
+      type: "counterarguments" as const,
+      label: `Stress Test — Attacker: ${risk}`,
+      responses: [],
+      consensusScore: 80,
+      completed: true,
+    };
+    const withRound = (round: typeof empty | Omit<typeof empty, "completed">) =>
+      snapshotToMarkdown({
+        ...RED_TEAM_SNAPSHOT,
+        rounds: [RED_TEAM_SNAPSHOT.rounds[0], round],
+      });
+    const note =
+      "_No call was made in this round: no other seat had a statement on record to attack._";
+    expect(withRound(empty)).toContain(
+      `## Round 2 — Stress Test — Attacker: ${risk}\n_Consensus score: 80%_\n\n${note}\n`,
+    );
+    const { completed: _completed, ...cutShort } = empty;
+    expect(withRound(cutShort)).not.toContain(note);
+    expect(md).not.toContain(note);
+  });
+
   it("notes what could not be recorded, and copes with an attack that has no quote or argument", () => {
     const seats = RED_TEAM_SNAPSHOT.participants;
     const section = ledgerToMarkdown(

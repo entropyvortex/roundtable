@@ -28,14 +28,18 @@ interface ModelCall {
 
 /** What the fake model answers; a thrown error is a failed provider call. */
 let script: (call: ModelCall) => string = () => "Analysis complete.\nCONFIDENCE: 70";
+/** How long the fake model takes to answer, in ms. Live providers do not finish in seat order. */
+let delayFor: (call: ModelCall) => number = () => 0;
 const calls: ModelCall[] = [];
 
 vi.mock("ai", () => ({
   streamText: vi.fn((opts: ModelCall) => {
     calls.push({ system: opts.system, prompt: opts.prompt });
     const text = script(opts);
+    const ms = delayFor(opts);
     return {
       textStream: (async function* () {
+        if (ms > 0) await new Promise((resolve) => setTimeout(resolve, ms));
         yield text;
       })(),
       usage: Promise.resolve({ inputTokens: 100, outputTokens: 50 }),
@@ -204,6 +208,7 @@ describe("Red team engine", () => {
   beforeEach(() => {
     calls.length = 0;
     script = () => "Analysis complete.\nCONFIDENCE: 70";
+    delayFor = () => 0;
     vi.spyOn(console, "error").mockImplementation(() => {});
   });
 
@@ -454,6 +459,110 @@ describe("Red team engine", () => {
     const done = events.at(-1);
     expect(done?.type === "consensus-complete" && done.summary).toContain("No attacks recorded.");
     expectSameLedgerFromTranscript(PANEL, events);
+  });
+
+  it("does not attack a seat whose opening failed, and does not ask it to defend", async () => {
+    // p-2's provider fails on the opening only. The fake attacker still names it.
+    script = (call) => {
+      if (isAttacker(call)) return ATTACKS[2];
+      const id = seatOf(call) as string;
+      if (isDefender(call)) return DEFENSES[`2:${id}`];
+      if (isFinal(call))
+        return id === "p-2"
+          ? "RULING a1: LANDED - doubled load\nFinal.\nCONFIDENCE: 60"
+          : "Final.\nCONFIDENCE: 60";
+      if (id === "p-2") throw new Error("HTTP 400");
+      return `${OPENING[id]}\nCONFIDENCE: 80`;
+    };
+    const events = await run(PANEL, { rounds: 3 });
+
+    // The attacker is shown one target, and the budget is the one-target budget.
+    const attackerCall = calls.find(isAttacker) as ModelCall;
+    expect(attackerCall.prompt).toContain("[p-3 — opening position, round 1]");
+    expect(attackerCall.prompt).not.toContain("p-2");
+    expect(attackerCall.prompt).not.toContain("on record");
+
+    // 3 openings (one failed) + the attacker + one defender + 3 finals.
+    expect(calls).toHaveLength(8);
+    expect(calls.filter(isDefender).map(seatOf)).toEqual(["p-3"]);
+
+    // The block aimed at p-2 is dropped; the one on p-3 is the run's only attack.
+    const final = ledgers(events).at(-1) as AttackLedger;
+    expect(final.attacks.map((a) => [a.id, a.attackerId, a.targetId, a.defense])).toEqual([
+      ["a1", "p-1", "p-3", "concede"],
+    ]);
+    expect(final.dropped).toBe(1);
+    // p-2 took no part in the exchange, so its ruling counts once it answers.
+    expect(final.attacks[0].rulings).toEqual([{ participantId: "p-2", ruling: "landed" }]);
+
+    const done = events.at(-1);
+    expect(done?.type === "consensus-complete" && done.summary).toContain(
+      "1 attack · 1 landed · 0 partly landed · 0 missed. Final",
+    );
+    expectSameLedgerFromTranscript(PANEL, events);
+  });
+
+  it("makes no call in a stress round when no other seat has said anything", async () => {
+    script = (call) => {
+      const id = seatOf(call) as string;
+      if (isFinal(call)) return "Final.\nCONFIDENCE: 60";
+      if (id !== "p-1") throw new Error("HTTP 400");
+      return `${OPENING[id]}\nCONFIDENCE: 80`;
+    };
+    const events = await run(PANEL, { rounds: 3 });
+
+    // 3 openings (two failed) + 3 finals: no attacker, no defender.
+    expect(calls).toHaveLength(6);
+    expect(calls.filter(isAttacker)).toHaveLength(0);
+    expect(calls.filter(isDefender)).toHaveLength(0);
+    expect(ledgers(events)).toEqual([]);
+
+    // The round still opens and closes, on the score it started with.
+    expect(events.filter((e) => e.type === "round-start").map((e) => e.round)).toEqual([1, 2, 3]);
+    const scores = events.flatMap((e) => (e.type === "round-end" ? [e.consensusScore] : []));
+    expect(scores).toHaveLength(3);
+    expect(scores[1]).toBe(scores[0]);
+
+    const done = events.at(-1);
+    expect(done?.type === "consensus-complete" && done.summary).toContain("No attacks recorded.");
+    expectSameLedgerFromTranscript(PANEL, events);
+  });
+
+  it("gives a reopened run the same ledger when the seats answered out of seat order", async () => {
+    // Found on a live run: four seats, two rulings per attack, and the faster
+    // provider's seats finished the final round first.
+    const four = [...PANEL, seat("p-4", 3)];
+    const who = (call: ModelCall) =>
+      four.find((p) => call.system.startsWith(p.persona.systemPrompt))?.id ?? "";
+    script = (call) => {
+      if (isAttacker(call))
+        return 'ATTACK 1\nTARGET: p-2\nQUOTE: "Splitting the database first removes most of the risk."\nSEVERITY: MAJOR\nWHY: The split needs a dual write.\nCONFIDENCE: 80';
+      const id = who(call);
+      if (isDefender(call)) return "It is staged table by table.\nVERDICT: REBUT\nCONFIDENCE: 70";
+      if (isFinal(call)) {
+        if (id === "p-3") return "RULING a1: LANDED - nobody budgeted it\nFinal.\nCONFIDENCE: 60";
+        if (id === "p-4") return "RULING a1: MISSED - staging answers it\nFinal.\nCONFIDENCE: 60";
+        return "Final.\nCONFIDENCE: 60";
+      }
+      return `${OPENING[id] ?? "Wait a quarter. The numbers are not in yet."}\nCONFIDENCE: 80`;
+    };
+    const finalDelay: Record<string, number> = { "p-1": 45, "p-2": 30, "p-3": 15, "p-4": 0 };
+    delayFor = (call) => (isFinal(call) ? (finalDelay[who(call)] ?? 0) : 0);
+    const events = await run(four, { rounds: 3 });
+
+    // The last seat's answer arrives first, so the stored round is not in seat order.
+    const finished = events.flatMap((e) =>
+      e.type === "participant-end" && e.round === 3 ? [e.participantId] : [],
+    );
+    expect(finished).toEqual(["p-4", "p-3", "p-2", "p-1"]);
+
+    const live = ledgers(events).at(-1) as AttackLedger;
+    expect(live.attacks[0].rulings).toEqual([
+      { participantId: "p-3", ruling: "landed" },
+      { participantId: "p-4", ruling: "missed" },
+    ]);
+    expect(live.attacks[0].outcome).toBe("split");
+    expectSameLedgerFromTranscript(four, events);
   });
 
   it("still lets the seats answer an attacker that ignores the format", async () => {

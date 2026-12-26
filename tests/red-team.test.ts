@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { PERSONAS } from "@/lib/personas";
 import {
+  attackableSeats,
   DEFENSE_LABELS,
   MAX_ATTACK_ARGUMENT_CHARS,
   MAX_ATTACK_QUOTE_CHARS,
@@ -24,6 +25,7 @@ import {
   formatLedgerTally,
   formatOwnVerdicts,
   isBenchOutcome,
+  isSkippedStressRound,
   keepLineBreaks,
   ledgerFromTranscript,
   markRoundUnparsed,
@@ -367,6 +369,47 @@ describe("statementsOf", () => {
   });
 });
 
+describe("attackableSeats", () => {
+  const responses = [
+    resp("p-1", 1, "opening"),
+    resp("p-2", 1, "[Error]", { error: "boom" }),
+    resp("p-3", 1, "[Error]", { error: "boom" }),
+    resp("p-3", 2, "a defense", as("defender")),
+  ];
+
+  it("keeps the seats that have said something and drops the ones that have not", () => {
+    expect(attackableSeats(PANEL, responses, 2).map((p) => p.id)).toEqual(["p-1"]);
+  });
+
+  it("counts a later statement once its round is over", () => {
+    expect(attackableSeats(PANEL, responses, 3).map((p) => p.id)).toEqual(["p-1", "p-3"]);
+  });
+
+  it("does not count a seat's own attack as a statement of position", () => {
+    const onlyAttacked = [
+      resp("p-1", 1, "[Error]", { error: "boom" }),
+      resp("p-1", 2, "ATTACK 1", as("attacker")),
+    ];
+    expect(attackableSeats([P1], onlyAttacked, 3)).toEqual([]);
+  });
+});
+
+describe("isSkippedStressRound", () => {
+  const round = { type: "counterarguments" as const, completed: true, responses: [] };
+
+  it("is a stress round that completed without an answer", () => {
+    expect(isSkippedStressRound(round)).toBe(true);
+  });
+
+  it("is not a round cut short, a round with an answer or a round of another kind", () => {
+    expect(isSkippedStressRound({ ...round, completed: undefined })).toBe(false);
+    expect(
+      isSkippedStressRound({ ...round, responses: [resp("p-1", 2, "[Error]", { error: "boom" })] }),
+    ).toBe(false);
+    expect(isSkippedStressRound({ ...round, type: "synthesis" })).toBe(false);
+  });
+});
+
 // ── Parsers ────────────────────────────────────────────────
 
 describe("parseAttackBlocks", () => {
@@ -435,6 +478,35 @@ Third paragraph.`);
       "ATTACK 1\nTARGET: p-2\nQUOTE: the split is the safe path (they say)\nWHY: no",
     );
     expect(bare.quote).toBe("the split is the safe path (they say)");
+  });
+
+  it("keeps a quotation mark that belongs to the quoted text", () => {
+    // From a live run: the target's sentence opens with a quoted word, and the
+    // attacker copied it faithfully inside the QUOTE line's own marks.
+    const [opens] = parseAttackBlocks(
+      'ATTACK 1\nTARGET: p-2\nQUOTE: "“Calcify” applies to the second, not the first."\nWHY: no',
+    );
+    expect(opens.quote).toBe("“Calcify” applies to the second, not the first.");
+    const [closes] = parseAttackBlocks(
+      'ATTACK 1\nTARGET: p-2\nQUOTE: "The split is what they call “safe”"\nWHY: no',
+    );
+    expect(closes.quote).toBe("The split is what they call “safe”");
+    const [straight] = parseAttackBlocks(
+      'ATTACK 1\nTARGET: p-2\nQUOTE: ""Calcify" applies to the second."\nWHY: no',
+    );
+    expect(straight.quote).toBe('"Calcify" applies to the second.');
+    // A second pair of marks around the whole quote is still only wrapping.
+    const [twice] = parseAttackBlocks(
+      'ATTACK 1\nTARGET: p-2\nQUOTE: "“The split is the safe path.”"\nWHY: no',
+    );
+    expect(twice.quote).toBe("The split is the safe path.");
+    // And the kept mark does not stop the quote from being found.
+    expect(
+      quoteAppearsIn(
+        opens.quote,
+        "Service cuts add failure. “Calcify” applies to the second, not the first.",
+      ),
+    ).toBe(true);
   });
 
   it("takes the target from the ATTACK header when there is no TARGET line", () => {
@@ -682,6 +754,36 @@ describe("attackOutcome", () => {
 });
 
 describe("fileAttacks", () => {
+  it("does not file an attack on a seat with nothing on record", () => {
+    // p-2's only answer failed. A live attacker, shown the empty seat, quoted
+    // the placeholder it was shown and the attack went on to be ruled "landed".
+    const priorResponses = [R1[0], resp("p-2", 1, "[Error]", { error: "boom" }), R1[2]];
+    const ledger = fileAttacks(emptyLedger(), {
+      round: 2,
+      attacker: P1,
+      defenders: [P2, P3],
+      content: ATTACK_R2.replace(
+        "Splitting the database first removes most of the risk.",
+        "no statement on record",
+      ),
+      priorResponses,
+    });
+    expect(ledger.attacks.map((a) => [a.id, a.targetId])).toEqual([["a1", "p-3"]]);
+    expect(ledger.dropped).toBe(1);
+    expect(ledger.unparsedRounds).toEqual([]);
+
+    // When that was the only attack, the round has nothing usable in it.
+    const none = fileAttacks(emptyLedger(), {
+      round: 2,
+      attacker: P1,
+      defenders: [P2],
+      content: ATTACK_R2,
+      priorResponses,
+    });
+    expect(none.attacks).toEqual([]);
+    expect(none.unparsedRounds).toEqual([{ round: 2, attackerId: "p-1" }]);
+  });
+
   it("files one attack per target with ids, verified quotes and the round they came from", () => {
     const ledger = fileAttacks(emptyLedger(), {
       round: 2,
@@ -1445,15 +1547,25 @@ describe("buildAttackerUserPrompt", () => {
     expect(unquoted).toContain("- a1 (round 2) on p-2: (no quote) — the target's verdict: none");
   });
 
-  it("says so when a target has nothing on record", () => {
+  it("leaves a seat with nothing on record out of the targets", () => {
+    // Told to attack every listed target, a live model filed an attack on the
+    // empty seat too, quoting the placeholder line it was shown.
     const prompt = buildAttackerUserPrompt({
       question: "Q",
-      defenders: [P2],
-      priorResponses: [resp("p-2", 1, "[Error]", { error: "boom" })],
+      defenders: [P2, P3],
+      priorResponses: [
+        resp("p-2", 1, "[Error]", { error: "boom" }),
+        resp("p-3", 1, "Run both systems in parallel."),
+      ],
       ledger: emptyLedger(),
       round: 2,
     });
-    expect(prompt).toContain("[p-2 — no statement on record]");
+    // The whole block: one target, and no empty entry where p-2 would have been.
+    expect(prompt).toContain(
+      "--- TARGETS ---\n[p-3 — opening position, round 1]\nRun both systems in parallel.\n--- END TARGETS ---",
+    );
+    expect(prompt).not.toContain("p-2");
+    expect(prompt).not.toContain("on record");
   });
 });
 

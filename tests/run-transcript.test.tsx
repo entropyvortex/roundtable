@@ -208,6 +208,22 @@ describe("Transcript — live run", () => {
     expect(within(card).queryByTestId("md")).not.toBeInTheDocument();
   });
 
+  it("says so when a Red team stress round closed without a call", () => {
+    const note = /No call was made in this round: no other seat had a statement on record/;
+    const store = startLive();
+    act(() => {
+      useArenaStore.setState({ runOptions: { ...DEFAULT_OPTIONS, engine: "adversarial" } });
+      store.startRound(2, "counterarguments", "Stress Test — Attacker: Risk Analyst");
+    });
+    render(<Transcript />);
+    // Open, nothing in it yet: the attacker may still be about to answer.
+    expect(screen.queryByText(note)).not.toBeInTheDocument();
+
+    act(() => store.endRound(2, 80));
+    expect(screen.getByText(note)).toBeInTheDocument();
+    expect(cards()).toHaveLength(0);
+  });
+
   it("scrolls to a response requested through shared navigation", async () => {
     const { useTranscriptNav } = await import("@/components/run/navigation");
     useArenaStore.getState().loadSnapshot(FIXTURE_SNAPSHOT);

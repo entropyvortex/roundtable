@@ -30,6 +30,7 @@ import type {
   AttackOutcome,
   AttackSeverity,
   BenchRuling,
+  ConsensusRound,
   DefenseVerdict,
   Participant,
   RedTeamRole,
@@ -186,6 +187,35 @@ export function statementsOf(
     .sort((a, b) => a.roundNumber - b.roundNumber);
 }
 
+/**
+ * The seats an attacker can be pointed at in `round`: those with a statement
+ * on record. A seat whose every answer failed has said nothing, so there is
+ * nothing to quote, nothing to break and nothing for it to defend.
+ */
+export function attackableSeats<T extends { id: string }>(
+  seats: readonly T[],
+  responses: readonly RoundResponse[],
+  round: number,
+): T[] {
+  return seats.filter((seat) => statementsOf(seat.id, responses, round).length > 0);
+}
+
+/** What a reader is told about a stress round that closed without a call. */
+export const SKIPPED_STRESS_ROUND_NOTE =
+  "No call was made in this round: no other seat had a statement on record to attack.";
+
+/**
+ * A stress round the engine closed without a call because `attackableSeats`
+ * was empty. A round cut short by a stop is not one: it never completed.
+ */
+export function isSkippedStressRound(
+  round: Pick<ConsensusRound, "type" | "completed" | "responses">,
+): boolean {
+  return (
+    round.type === "counterarguments" && round.completed === true && round.responses.length === 0
+  );
+}
+
 /** The opening position and, when there is one, the latest statement after it. */
 function positionBlocks(statements: readonly RoundResponse[]): RoundResponse[] {
   if (statements.length <= 1) return [...statements];
@@ -229,7 +259,26 @@ function bare(line: string): string {
  */
 function unquote(text: string): string {
   const wrapped = /^["“«]([\s\S]*)["”»][^"“”«»]*$/.exec(text.trim());
-  return (wrapped ? wrapped[1] : text).trim().replace(/^["“”'‘’«»\s]+|["“”'‘’«»\s]+$/g, "");
+  const inner = (wrapped ? wrapped[1] : text).trim();
+  const stripped = inner.replace(/^["“”'‘’«»\s]+|["“”'‘’«»\s]+$/g, "");
+  // A mark at the edge can belong to the quoted text itself (“Calcify” applies
+  // to the second). Taking it off would leave its other half behind.
+  return marksPairUp(inner) && !marksPairUp(stripped) ? inner : stripped;
+}
+
+/** Whether double quotation marks pair up: each ” or » closes an earlier “ or «, and straight ones come in twos. */
+function marksPairUp(text: string): boolean {
+  let curly = 0;
+  let angle = 0;
+  let straight = 0;
+  for (const ch of text) {
+    if (ch === "“") curly += 1;
+    else if (ch === "”" && --curly < 0) return false;
+    else if (ch === "«") angle += 1;
+    else if (ch === "»" && --angle < 0) return false;
+    else if (ch === '"') straight += 1;
+  }
+  return curly === 0 && angle === 0 && straight % 2 === 0;
 }
 
 /**
@@ -442,9 +491,10 @@ export interface FileAttacksInput {
 
 /**
  * Add the attacks an attacker filed to the ledger. One attack per target
- * and round: a block that names nobody on the panel, or a second block
- * for the same target, is counted in `dropped`. A round with no usable
- * block at all is recorded in `unparsedRounds`.
+ * and round: a block that names nobody on the panel, a block aimed at a
+ * seat with nothing on record, or a second block for the same target, is
+ * counted in `dropped`. A round with no usable block at all is recorded
+ * in `unparsedRounds`.
  */
 export function fileAttacks(ledger: AttackLedger, input: FileAttacksInput): AttackLedger {
   const filed: Attack[] = [];
@@ -456,6 +506,11 @@ export function fileAttacks(ledger: AttackLedger, input: FileAttacksInput): Atta
       continue;
     }
     const statements = statementsOf(targetId, input.priorResponses, input.round);
+    // A seat with nothing on record made no claim: an attack on it is not filed.
+    if (statements.length === 0) {
+      dropped += 1;
+      continue;
+    }
     const source = block.quote
       ? [...statements].reverse().find((s) => quoteAppearsIn(block.quote, s.content))
       : undefined;
@@ -604,7 +659,16 @@ export function ledgerFromTranscript(
     last.number > lastAttackRound &&
     last.responses.every((r) => !r.role)
   ) {
-    ledger = recordRulings(ledger, last.responses);
+    // The engine records rulings in seat order. A stored round keeps its
+    // answers in the order they finished, which with live providers is not
+    // seat order: without this a reopened run lists the same rulings in a
+    // different order from the run as it streamed.
+    const seatIndex = new Map(seats.map((p, i) => [p.id, i]));
+    const at = (r: RoundResponse) => seatIndex.get(r.participantId) ?? seats.length;
+    ledger = recordRulings(
+      ledger,
+      [...last.responses].sort((a, b) => at(a) - at(b)),
+    );
   }
   return ledger;
 }
@@ -888,13 +952,13 @@ export interface AttackerUserInput {
 }
 
 export function buildAttackerUserPrompt(input: AttackerUserInput): string {
-  const targets = input.defenders.map((d) => {
-    const blocks = positionBlocks(statementsOf(d.id, input.priorResponses, input.round));
-    if (blocks.length === 0) return `[${d.id} — no statement on record]`;
-    return blocks
+  // A seat with nothing on record is left out: told to attack every listed
+  // target, a model files an attack on the empty one too.
+  const targets = attackableSeats(input.defenders, input.priorResponses, input.round).map((d) =>
+    positionBlocks(statementsOf(d.id, input.priorResponses, input.round))
       .map((r) => `[${d.id} — ${statementLabel(r)}]\n${stripRoundMarkers(r.content)}`)
-      .join("\n\n");
-  });
+      .join("\n\n"),
+  );
   const already = input.ledger.attacks.map(
     (a) =>
       `- ${a.id} (round ${a.round}) on ${a.targetId}: ${a.quote ? `"${a.quote}"` : "(no quote)"} — the target's verdict: ${

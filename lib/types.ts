@@ -229,7 +229,7 @@ export interface AttackLedger {
   attacks: Attack[];
   /** Stress rounds whose attacker did not file a single attack in the required format. */
   unparsedRounds: Array<{ round: number; attackerId: string }>;
-  /** Attack blocks dropped: no resolvable target, or a second attack on the same target. */
+  /** Attack blocks dropped: no resolvable target, a target with nothing on record, or a second attack on the same target. */
   dropped: number;
 }
 

@@ -11,7 +11,7 @@
 
 import { useEffect, useMemo, type ReactNode } from "react";
 import { History } from "lucide-react";
-import { pickAttackerIndex } from "@/lib/red-team";
+import { SKIPPED_STRESS_ROUND_NOTE, isSkippedStressRound, pickAttackerIndex } from "@/lib/red-team";
 import { useArenaStore } from "@/lib/store";
 import type { ConsensusRound, Participant } from "@/lib/types";
 import { roundTypeLabel } from "@/lib/score-label";
@@ -194,6 +194,9 @@ export default function Transcript({ nav: external }: TranscriptProps) {
                   ) : null}
                 </div>
                 {seatsFor(active).map((p) => renderSeat(p, active))}
+                {redTeam && isSkippedStressRound(active) && (
+                  <p className="text-sm text-fg-muted">{SKIPPED_STRESS_ROUND_NOTE}</p>
+                )}
               </div>
             )
           )}

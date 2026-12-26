@@ -213,7 +213,8 @@ export default function AttackLedger({ onJump }: AttackLedgerProps) {
     notes.push(
       <>
         {ledger.dropped} attack {plural(ledger.dropped, "block was", "blocks were")} left out: no
-        identifiable target, or a second attack on the same seat in one round.
+        identifiable target, a target with nothing on record, or a second attack on the same seat in
+        one round.
       </>,
     );
   }
@@ -221,7 +222,7 @@ export default function AttackLedger({ onJump }: AttackLedgerProps) {
     notes.push(
       <>
         Not attacked: {summary.untested.map(name).join(", ")}. A seat is not attacked in a round it
-        attacks in; add rounds so every position is tested.
+        attacks in, nor while it has nothing on record; add rounds so every position is tested.
       </>,
     );
   }

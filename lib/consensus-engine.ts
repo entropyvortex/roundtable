@@ -61,6 +61,7 @@ import { findResolvedModel } from "./providers";
 import { JUDGE_PERSONA } from "./personas";
 import { addUsage, estimateCost, ZERO_USAGE } from "./pricing";
 import {
+  attackableSeats,
   buildAttackerSystemPrompt,
   buildAttackerUserPrompt,
   buildDefenderSystemPrompt,
@@ -705,7 +706,16 @@ async function runAdversarialConsensus(
 
     const attackerIdx = pickAttackerIndex(round, participants.length);
     const attacker = participants[attackerIdx];
-    const defenders = participants.filter((_, i) => i !== attackerIdx);
+    // The attacker reads its targets' own statements (never its own, never
+    // earlier attacks dressed up as positions) and the attacks already filed.
+    const priorResponses = allResponses.slice();
+    // A seat whose every answer failed has no statement on record: it is not
+    // a target and is not paid to defend nothing.
+    const defenders = attackableSeats(
+      participants.filter((_, i) => i !== attackerIdx),
+      priorResponses,
+      round,
+    );
 
     emit({
       type: "round-start",
@@ -714,9 +724,13 @@ async function runAdversarialConsensus(
       label: `Stress Test — Attacker: ${attacker.persona.name}`,
     });
 
-    // The attacker reads its targets' own statements (never its own, never
-    // earlier attacks dressed up as positions) and the attacks already filed.
-    const priorResponses = allResponses.slice();
+    if (defenders.length === 0) {
+      // Nobody has said anything to attack: no call is made and the score
+      // carries over unchanged.
+      emit({ type: "round-end", round, consensusScore: lastScore });
+      continue;
+    }
+
     const attackerResponse = await streamParticipant(
       attacker,
       buildAttackerSystemPrompt(round, totalRounds, defenders.length),

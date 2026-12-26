@@ -9,7 +9,9 @@ import {
   DEFENSE_LABELS,
   OUTCOME_LABELS,
   RULING_LABELS,
+  SKIPPED_STRESS_ROUND_NOTE,
   formatLedgerTally,
+  isSkippedStressRound,
   keepLineBreaks,
   ledgerFromTranscript,
   parseDefenseVerdict,
@@ -63,6 +65,10 @@ export function snapshotToMarkdown(snapshot: SessionSnapshot): string {
     lines.push(`## Round ${round.number} — ${round.label}`);
     lines.push(`_Consensus score: ${round.consensusScore}%_`);
     lines.push("");
+    if (snapshot.engine === "adversarial" && isSkippedStressRound(round)) {
+      lines.push(`_${SKIPPED_STRESS_ROUND_NOTE}_`);
+      lines.push("");
+    }
     for (const r of round.responses) {
       const p = snapshot.participants.find((x) => x.id === r.participantId);
       const heading = p
@@ -176,7 +182,7 @@ export function ledgerToMarkdown(
   }
   if (ledger.dropped > 0) {
     lines.push(
-      `- ${ledger.dropped} attack ${ledger.dropped === 1 ? "block was" : "blocks were"} left out (no identifiable target, or a second attack on the same seat in one round).`,
+      `- ${ledger.dropped} attack ${ledger.dropped === 1 ? "block was" : "blocks were"} left out (no identifiable target, a target with nothing on record, or a second attack on the same seat in one round).`,
     );
   }
   if (ledger.unparsedRounds.length > 0 || ledger.dropped > 0) lines.push("");
