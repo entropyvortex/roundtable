@@ -60,14 +60,18 @@
       "postcss": "8.5.23",
       "undici@>=7": "7.30.1",
       "sharp": "0.35.5",
-      "vite@>=8 <8.1.6": "8.1.6",
+      "vite@>=8 <8.1.7": "8.1.7",
       "brace-expansion@>=1 <2": "1.1.21",
       "brace-expansion@>=3 <5.0.12": "5.0.12",
       "@babel/core": "7.29.6",
       "source-map-js@>=1 <1.2.2": "1.2.2",
-      "postcss-selector-parser@<6.1.5": "6.1.5",
+      "postcss-selector-parser@<6.1.6": "6.1.6",
       "zod@<4.6.6": "4.6.7",
-      "typescript-eslint@>=8 <8.73.0": "8.73.0"
+      "typescript-eslint@>=8 <8.73.0": "8.73.0",
+      "minimatch@>=11 <11.0.10": "11.0.13",
+      "cross-spawn@>=7 <7.1.1": "7.1.2",
+      "parse5@>=8 <8.1.1": "8.1.1",
+      "semver@>=6 <6.3.2": "6.3.2"
     }
   }
 }
