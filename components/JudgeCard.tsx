@@ -4,7 +4,9 @@
 // Judge Card — non-voting synthesizer verdict
 // ─────────────────────────────────────────────────────────────
 // Completed: Majority / Minority / Unresolved from the parsed judge
-// result (falls back to the full text when parsing found nothing).
+// result (falls back to the full text when parsing found nothing). A
+// Red team verdict opens with its "Stress test" section: what broke
+// and what held, in the judge's words.
 // Running: streams `judgeStream` live as plain text; markdown is parsed
 // once the verdict is complete, not on every frame.
 
@@ -33,7 +35,11 @@ export default function JudgeCard() {
   const meta = judge
     ? `${judge.providerName} · ${judge.modelId} · non-voting`
     : "Non-voting summariser";
-  const structured = !running && !!judge && SECTIONS.some((s) => judge[s.key].trim().length > 0);
+  const stressVerdict = stripJudgeConfidence(judge?.stressVerdict ?? "");
+  const structured =
+    !running &&
+    !!judge &&
+    (stressVerdict.length > 0 || SECTIONS.some((s) => judge[s.key].trim().length > 0));
   const fullText = stripJudgeConfidence(running ? stream : (judge?.content ?? ""));
 
   return (
@@ -52,6 +58,14 @@ export default function JudgeCard() {
       {structured && judge ? (
         <>
           <div className="space-y-4">
+            {stressVerdict && (
+              <div className="border-l-2 border-accent pl-3">
+                <h3 className="text-[13px] font-semibold text-fg-muted">Stress test</h3>
+                <div className="prose-rt mt-1">
+                  <Markdown>{stressVerdict}</Markdown>
+                </div>
+              </div>
+            )}
             {SECTIONS.map(({ key, title, stripe }) => {
               const text = stripJudgeConfidence(judge[key]);
               return (

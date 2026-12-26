@@ -4,6 +4,8 @@
 // Brief — the answer first: score, verdict, where they split,
 // who moved. Fills in progressively while the run streams.
 // ─────────────────────────────────────────────────────────────
+// A Red team run leads with the attack ledger: what was attacked and
+// what survived says more about such a run than the score does.
 
 import { useMemo, type ReactNode } from "react";
 import { AlertCircle, Info } from "lucide-react";
@@ -12,6 +14,7 @@ import { SCORE_EXPLAINER, scoreLabel } from "@/lib/score-label";
 import { Badge, Skeleton, Tooltip } from "@/components/ui";
 import JudgeCard from "../JudgeCard";
 import ClaimsPanel from "../ClaimsPanel";
+import AttackLedger from "./AttackLedger";
 import { BriefSection, MutedNote } from "./BriefSection";
 import WhoMoved from "./WhoMoved";
 import { completedRounds, findResponseTarget, type JumpTarget } from "./navigation";
@@ -42,6 +45,7 @@ export default function Brief({ onJump }: BriefProps) {
   const claims = useArenaStore((s) => s.claims);
   const claimsRunning = useArenaStore((s) => s.claimsRunning);
   const sharedView = useArenaStore((s) => s.sharedView);
+  const hasLedger = useArenaStore((s) => s.attackLedger !== null);
 
   const failed = runError !== null;
   const finished = !isRunning && (finalScore !== null || rounds.length > 0);
@@ -94,9 +98,16 @@ export default function Brief({ onJump }: BriefProps) {
     );
   }
 
+  // A failed run leads with the failure; its ledger, if it got that far, follows.
+  const redTeam = options.engine === "adversarial";
+  const ledgerFirst = redTeam && !failed;
+  const ledgerAfterScore = redTeam && failed && hasLedger;
+
   return (
     <div className="space-y-4">
+      {ledgerFirst && <AttackLedger onJump={onJump} />}
       <ScoreSummary />
+      {ledgerAfterScore && <AttackLedger onJump={onJump} />}
       {judgeBlock}
       {claimsBlock}
       {(!failed || rounds.length > 0) && <WhoMoved />}

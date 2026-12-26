@@ -9,6 +9,7 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { X } from "lucide-react";
 import type { HistoryEntry } from "@/lib/history";
+import { snapshotLedgerTally } from "@/lib/red-team";
 import { engineLabel, scoreLabel } from "@/lib/score-label";
 import type { Participant, SessionSnapshot } from "@/lib/types";
 import { excerpt, formatAbsoluteTime, formatChange, formatCost, formatTokens } from "@/lib/format";
@@ -236,6 +237,8 @@ export default function CompareRuns({ a: first, b: second, onClose }: CompareRun
   const cb = contradictionCount(sb);
   const ma = majority(sa);
   const mb = majority(sb);
+  const ta = snapshotLedgerTally(sa);
+  const tb = snapshotLedgerTally(sb);
 
   return (
     <section
@@ -326,6 +329,14 @@ export default function CompareRuns({ a: first, b: second, onClose }: CompareRun
               b={<Score score={b.score} />}
               change={formatChange(a.score, b.score)}
             />
+            {(ta || tb) && (
+              <Row
+                label="Stress test"
+                labelSub="Red team attacks"
+                a={ta ?? <Muted>No attack ledger</Muted>}
+                b={tb ?? <Muted>No attack ledger</Muted>}
+              />
+            )}
             <Row
               label="Judge majority"
               a={ma ?? <Muted>No judge verdict</Muted>}

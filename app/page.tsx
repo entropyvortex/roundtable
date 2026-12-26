@@ -421,6 +421,7 @@ function processEvent(event: ConsensusEvent): "complete" | "failed" | null {
         event.usage,
         event.durationMs,
         event.error,
+        event.role,
       );
       if (event.error) {
         const p = s.participants.find((x) => x.id === event.participantId);
@@ -436,6 +437,9 @@ function processEvent(event: ConsensusEvent): "complete" | "failed" | null {
       break;
     case "disagreements":
       s.addDisagreements(event.round, event.disagreements);
+      break;
+    case "attack-ledger":
+      s.setAttackLedger(event.ledger);
       break;
     case "early-stop":
       s.setEarlyStopped({ round: event.round, delta: event.delta, reason: event.reason });

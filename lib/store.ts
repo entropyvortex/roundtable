@@ -19,6 +19,7 @@ import type {
 import { addUsage, ZERO_USAGE } from "./pricing";
 import { optionsForEngine } from "./engine-rules";
 import { MAX_ATTEMPTS, MAX_CHECKS_PER_ATTEMPT, MIN_ATTEMPTS } from "./limits";
+import { ledgerFromTranscript } from "./red-team";
 
 let attemptCounter = 0;
 
@@ -100,6 +101,8 @@ export const useArenaStore = create<ArenaState>((set, get) => ({
 
   claims: null,
   claimsRunning: false,
+
+  attackLedger: null,
 
   sweepActive: false,
   sweepEngines: [],
@@ -297,6 +300,7 @@ export const useArenaStore = create<ArenaState>((set, get) => ({
       ...freshUsageState(),
       claims: null,
       claimsRunning: false,
+      attackLedger: null,
       sharedView: false,
       abortController: controller,
       runStartedAt: Date.now(),
@@ -347,6 +351,7 @@ export const useArenaStore = create<ArenaState>((set, get) => ({
     usage,
     durationMs,
     error,
+    role,
   ) =>
     set((s) => {
       const nextUsageByParticipant = { ...s.usageByParticipant };
@@ -373,6 +378,7 @@ export const useArenaStore = create<ArenaState>((set, get) => ({
                     durationMs,
                     usage,
                     error,
+                    ...(role ? { role } : {}),
                   },
                 ],
               }
@@ -436,6 +442,8 @@ export const useArenaStore = create<ArenaState>((set, get) => ({
         tokenTotal: nextTotal,
       };
     }),
+
+  setAttackLedger: (ledger) => set({ attackLedger: ledger }),
 
   startSweep: (engines) =>
     set({
@@ -527,6 +535,7 @@ export const useArenaStore = create<ArenaState>((set, get) => ({
         ...freshUsageState(),
         claims: null,
         claimsRunning: false,
+        attackLedger: null,
         sharedView: false,
         abortController: null,
         runStartedAt: null,
@@ -574,6 +583,9 @@ export const useArenaStore = create<ArenaState>((set, get) => ({
       usageByParticipant,
       claims: snapshot.claims ?? null,
       claimsRunning: false,
+      // A snapshot can come from an edited permalink, so the ledger stored in
+      // it is not read: the ledger is computed again from the transcript.
+      attackLedger: ledgerFromTranscript(snapshot.participants, snapshot.rounds),
       compare: null,
       roundsCompleted: snapshot.rounds.length,
       progress: 1,
@@ -606,6 +618,7 @@ export const useArenaStore = create<ArenaState>((set, get) => ({
       judge: s.judge,
       disagreements: s.disagreements,
       claims: s.claims,
+      ...(s.attackLedger ? { attackLedger: s.attackLedger } : {}),
       tokenTotal: s.tokenTotal,
       createdAt: Date.now(),
     };

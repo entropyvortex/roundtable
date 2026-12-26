@@ -12,6 +12,7 @@ import { useArenaStore } from "@/lib/store";
 import type { EngineType, SessionSnapshot } from "@/lib/types";
 import { engineLabel, scoreLabel } from "@/lib/score-label";
 import { excerpt, formatCost, formatTokens } from "@/lib/format";
+import { snapshotLedgerTally } from "@/lib/red-team";
 import { Badge, Button, cn } from "@/components/ui";
 import { BriefSection } from "./BriefSection";
 
@@ -143,11 +144,14 @@ function EngineRow({ row, onOpen }: { row: Row; onOpen: (s: SessionSnapshot) => 
       : String(s.claims.contradictions.length)
     : "—";
   const majority = s.judge?.majorityPosition?.trim();
+  // Red team only: what the stress test did to the positions.
+  const tally = snapshotLedgerTally(s);
 
   return (
     <tr className="border-b border-border last:border-0">
       <th scope="row" className={cn(cell, "font-medium text-fg")}>
         {name}
+        {tally && <p className="mt-0.5 max-w-[200px] font-normal text-fg-muted">{tally}</p>}
       </th>
       <td className={cell}>
         {s.finalScore !== null ? (

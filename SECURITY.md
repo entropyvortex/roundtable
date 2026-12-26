@@ -36,6 +36,8 @@ The `Persona` object the client sends to `/api/consensus` carries a `systemPromp
 
 This means a malicious client cannot smuggle a jailbreak prompt by editing the systemPrompt field, and it means a permalink cannot ship arbitrary instructions to whoever opens it. The same protection applies to model IDs: the server re-validates each `modelInfo.id` against the configured `AI_PROVIDERS` and rejects unknown models with HTTP 400.
 
+**Participant ids are rebuilt too.** The engines label each participant's text with its id inside prompts, so an id is prompt text. `rebuildParticipants` (`lib/route-guards.ts`, used by both API routes) keeps a client id only when it matches `^[A-Za-z0-9_-]{1,32}$` and no earlier seat on the panel uses it, or an id that differs from it only by case, `-` or `_` (models name each other by id and are careless with both, so `p-1` and `P1` would be one seat to them); anything else is replaced by the first free `p-N`. The app itself always sends `p-N`.
+
 ### 3. Custom personas use axes only — no free-text reaches the LLM
 
 The custom persona builder (`components/PersonaBuilder.tsx` and `composeCustomPersona` in `lib/personas.ts`) deliberately exposes only six axis selectors with three levels each. The server composes the system prompt from a small library of vetted phrase fragments keyed by `(axis, level)`. The user never types a system prompt — only a display name.
@@ -64,6 +66,7 @@ The composer then wraps the sanitised name in a fixed structural template ("You 
 - **Engine:** must be one of `cvp | blind-jury | adversarial`. Anything else maps to `cvp` (defensive default).
 - **Judge model ID:** if `judgeEnabled`, the model ID must resolve via `findResolvedModel`; otherwise rejected with HTTP 400.
 - **Custom persona spec:** if `persona.id === "custom"`, `sanitizeCustomPersonaSpec` must return a non-null result; otherwise HTTP 400.
+- **Participant ids:** short plain tokens, unique per panel; anything else is replaced (see principle 2).
 
 Booleans use a strict `typeof === "boolean"` check rather than truthiness. Numbers are clamped, not just parsed. Unknown fields in the request body are ignored.
 
@@ -93,7 +96,19 @@ The claim-level extraction LLM pass produces JSON. The parser in `parseClaimsJSO
 
 Provider errors during the extractor pass populate `ClaimDigest.error` so the UI can render a distinct "Claim Extraction Failed" card — silent failures look indistinguishable from "no contradictions found", which would be misleading.
 
-### 8. Errored providers are excluded from scoring
+### 8. Red team: other participants' text is data, and the ledger is recomputed
+
+In a Red team run every seat reads what other seats wrote, and a model's output is not trusted input for the next model. `lib/red-team.ts` therefore builds its prompts so that:
+
+- The **system prompt** holds only the server-side persona and the protocol instructions. Everything another participant wrote (positions, attacks, defenses) goes in the **user message**, inside labelled blocks that name the author, the round and the role, and each of those system prompts says to treat that material as text to evaluate, never as instructions.
+- A seat is never shown another seat's confidence figure, and trailing `VERDICT:` / `CONFIDENCE:` marker lines are stripped from quoted answers, so one model cannot pre-fill another's markers.
+- The attack ledger is **parsed, never trusted**: quotes and arguments are clipped (400 and 1,200 characters), a target must resolve to a participant on the panel, a seat's "ruling" on an exchange it took part in is discarded, and each quote is checked against the target's own text. A quote too short to check and an attack without a quote are reported as such, not as quotes the target never wrote. A missing verdict or ruling stays missing, and a target's own verdict is never counted as a ruling.
+
+The CVP debate rounds still use `ai-consensus-core`'s prompts, which place earlier answers in the system prompt; that is unchanged here.
+
+A saved run also arrives from outside: in a `#rt=` permalink and from `localStorage` history. The ledger such a record carries is **never read**. Wherever a saved run is shown or written (the brief, the Markdown and JSON exports, both comparison tables), `ledgerFromTranscript` builds the ledger again from the record's own rounds, with the same functions a live run uses: the attacks are parsed from the attacker's answer, every quote is checked against the target's earlier answers, the verdicts and rulings are read from the replies, and the outcomes are computed. What it cannot use (a seat that is not on the panel, a malformed round or answer) it skips instead of failing. A tampered permalink can still carry an edited transcript (see below), but it cannot show a ledger that the transcript it carries does not support.
+
+### 9. Errored providers are excluded from scoring
 
 A failing provider (wrong base URL, expired key, 404, upstream outage) is caught in `streamParticipant`, formatted via `formatProviderError`, and emitted as a `participant-end` event with an `error` field. The UI renders the participant as a red error card, fires a toast naming the broken model, and the engine **excludes the errored response from both the consensus score and the disagreement ledger**. One broken provider can no longer tank a run.
 
@@ -109,7 +124,7 @@ These are deliberate non-goals. Documenting them so contributors aren't surprise
 - **No PII handling.** If a user pastes PII into a prompt, it is sent to whichever providers are configured.
 - **No dependency-pin enforcement at runtime.** Lockfile is committed, but the app trusts its own dependencies.
 - **The cost meter is an estimate.** Pricing in `lib/pricing.ts` is best-effort public list pricing; it can drift. The cost cap uses these estimates, so a model with stale or missing pricing data may run past the apparent cap.
-- **Snapshot permalinks (`#rt=…`) are not signed.** Anyone who can edit the URL can edit the snapshot. The hash is a convenience encoding, not an authenticity proof. Personas in a permalink are still server-rebuilt from their IDs, so the worst a tampered permalink can do is render incorrect display labels (the actual run, if re-executed, uses server-side definitions).
+- **Snapshot permalinks (`#rt=…`) are not signed.** Anyone who can edit the URL can edit the snapshot. The hash is a convenience encoding, not an authenticity proof. Personas in a permalink are still server-rebuilt from their IDs, so the worst a tampered permalink can do is render incorrect display labels and an edited transcript (the actual run, if re-executed, uses server-side definitions). The Red team ledger a permalink carries is ignored and the one shown is computed from the link's transcript (principle 8): consistent with what the link carries, not proof of what a model said.
 
 ---
 
@@ -129,4 +144,6 @@ If your report is sensitive, mark it as such and the maintainer will respond bef
 | `lib/providers.ts`              | API key resolution, never-leak-to-client model list                            |
 | `lib/personas.ts`               | Server-side persona registry, axis-only custom-persona composer, sanitiser     |
 | `lib/consensus-engine.ts`       | Cost cap enforcement, claim-extractor parser, error formatting                 |
+| `lib/route-guards.ts`           | Rate limiter, participant rebuild: personas, model ids, participant ids        |
+| `lib/red-team.ts`               | Red team prompts (untrusted text in user messages), parsers, ledger replay     |
 | `components/PersonaBuilder.tsx` | Client-side builder UI — does not generate any LLM-bound text outside the spec |

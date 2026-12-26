@@ -5,7 +5,9 @@
 // ─────────────────────────────────────────────────────────────
 // Lines are an inline SVG stretched to the plot box (non-scaling
 // strokes keep them crisp); points and axis labels are HTML so text
-// stays at a readable 12px at any width. Errored answers are skipped.
+// stays at a readable 12px at any width. Errored answers are skipped,
+// and so is a Red team attacker's turn: that number says how sure the
+// attacker is that its attacks land, not how sure it is of a position.
 
 import { useMemo } from "react";
 import { useArenaStore } from "@/lib/store";
@@ -25,7 +27,9 @@ export default function ConfidenceTrajectory() {
       participants.map((p) => ({
         participant: p,
         points: rounds.flatMap((r, index) => {
-          const res = r.responses.find((x) => x.participantId === p.id && !x.error);
+          const res = r.responses.find(
+            (x) => x.participantId === p.id && !x.error && x.role !== "attacker",
+          );
           return res && Number.isFinite(res.confidence)
             ? [{ index, round: r.number, value: res.confidence }]
             : [];

@@ -9,6 +9,7 @@
 import type { Participant } from "./types";
 import { composeCustomPersona, getPersona, sanitizeCustomPersonaSpec } from "./personas";
 import { findResolvedModel } from "./providers";
+import { compactId } from "./red-team";
 
 /** JSON error response with the given status. */
 export function jsonError(message: string, status = 400): Response {
@@ -64,15 +65,39 @@ export function createRateLimiter(
   };
 }
 
+/** Participant ids are written into prompts, so only this shape is accepted from a client. */
+const SAFE_PARTICIPANT_ID = /^[A-Za-z0-9_-]{1,32}$/;
+
+/**
+ * The id a seat runs under: the client's when it is a short plain token
+ * nobody else on the panel uses, else `p-N` (the first free one). A
+ * client id is free text that ends up next to model output in prompts,
+ * so anything else would be a way to write instructions into them.
+ */
+export function safeParticipantId(raw: unknown, taken: ReadonlySet<string>): string {
+  // Models name each other by id and are not careful with case or dashes,
+  // so two ids that differ only that way ("p-1", "P1") count as the same.
+  const used = new Set([...taken].map(compactId));
+  if (typeof raw === "string" && SAFE_PARTICIPANT_ID.test(raw) && !used.has(compactId(raw))) {
+    return raw;
+  }
+  for (let n = taken.size + 1; ; n++) {
+    const id = `p-${n}`;
+    if (!used.has(compactId(id))) return id;
+  }
+}
+
 /**
  * Rebuild participants server-side. Never trusts client-supplied system
- * prompts or arbitrary model ids: models are re-resolved and personas
- * rebuilt from their ids (custom personas from a sanitised axis spec).
+ * prompts, arbitrary model ids or free-text participant ids: models are
+ * re-resolved, personas rebuilt from their ids (custom personas from a
+ * sanitised axis spec) and ids reduced to short unique tokens.
  */
 export function rebuildParticipants(
   raw: unknown[],
 ): { participants: Participant[] } | { error: string } {
   const participants: Participant[] = [];
+  const taken = new Set<string>();
   for (const p of raw as Array<{
     id?: unknown;
     modelInfo?: { id?: unknown };
@@ -95,8 +120,10 @@ export function rebuildParticipants(
       persona = getPersona(personaId);
     }
 
+    const id = safeParticipantId(p.id, taken);
+    taken.add(id);
     participants.push({
-      id: typeof p.id === "string" ? p.id : `p-${participants.length + 1}`,
+      id,
       modelInfo: {
         id: modelCompositeId,
         providerId: resolved.providerId,

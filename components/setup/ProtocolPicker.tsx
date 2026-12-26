@@ -10,7 +10,13 @@
 
 import { ChevronRight, Minus, Plus } from "lucide-react";
 import { useId, useState } from "react";
-import { MAX_ROUNDS, MIN_RED_TEAM_ROUNDS, MIN_ROUNDS, minRoundsFor } from "@/lib/engine-rules";
+import {
+  MAX_ROUNDS,
+  MIN_RED_TEAM_ROUNDS,
+  MIN_ROUNDS,
+  effectiveRounds,
+  minRoundsFor,
+} from "@/lib/engine-rules";
 import { MAX_COST_CAP_USD } from "@/lib/limits";
 import { engineDescription, engineLabel } from "@/lib/score-label";
 import { useArenaStore } from "@/lib/store";
@@ -45,6 +51,18 @@ export function suggestJudgeModel(
     preferred[0] ??
     availableModels[0]
   );
+}
+
+/**
+ * What a Red team round count covers. Each attack round one seat attacks
+ * every other seat, so the first attacker's own position is only tested
+ * when a second attack round follows.
+ */
+export function redTeamCoverage(rounds: number): string {
+  const attackRounds = effectiveRounds("adversarial", rounds) - 2;
+  return attackRounds === 1
+    ? "With one attack round the first seat only attacks, so its own position goes untested; 4 rounds test every position."
+    : `${attackRounds} attack rounds: every position is attacked at least once.`;
 }
 
 /** Parse the cost-cap input like the server: empty → no cap, else clamp to 0–50. */
@@ -255,7 +273,7 @@ export default function ProtocolPicker({ className }: ProtocolPickerProps) {
                   )}
                 >
                   {engine === "adversarial"
-                    ? `Red team needs at least ${MIN_RED_TEAM_ROUNDS}: opening positions, one or more attack rounds, then a final synthesis.`
+                    ? `Red team needs at least ${MIN_RED_TEAM_ROUNDS}: opening positions, one or more attack rounds, then a final synthesis. ${redTeamCoverage(rounds)}`
                     : options.earlyStop
                       ? "The most rounds the debate can run. Early stop may end it sooner."
                       : "Each round lets everyone answer the others again. More rounds cost more."}

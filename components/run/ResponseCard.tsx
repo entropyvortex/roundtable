@@ -7,11 +7,20 @@
 // danger card with the upstream message; the live round renders
 // streaming text or a waiting row. Completed/errored cards carry the
 // anchor `id` + `data-response-id` = `r{round}-{participantId}`.
+// In a Red team stress round the card says what the seat was doing: an
+// attacker's number is its confidence that the attacks land, a
+// defender's card carries the verdict it ended on.
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AlertCircle, Check, Copy, Loader2 } from "lucide-react";
 import { formatCost, formatDuration, formatTokens, stripConfidence } from "@/lib/format";
-import type { Participant, RoundResponse } from "@/lib/types";
+import {
+  DEFENSE_LABELS,
+  keepLineBreaks,
+  parseDefenseVerdict,
+  stripRoundMarkers,
+} from "@/lib/red-team";
+import type { DefenseVerdict, Participant, RoundResponse } from "@/lib/types";
 import { Badge, Button, PersonaDot, cn } from "@/components/ui";
 import Markdown from "../Markdown";
 import { responseAnchorId } from "./navigation";
@@ -45,6 +54,12 @@ function CardHeader({
   );
 }
 
+const VERDICT_TONE: Record<DefenseVerdict, "danger" | "warning" | "success"> = {
+  concede: "danger",
+  partial: "warning",
+  rebut: "success",
+};
+
 export interface ResponseCardProps {
   participant: Participant;
   response: RoundResponse;
@@ -58,7 +73,15 @@ export const ResponseCard = memo(function ResponseCard({
   roundLabel,
 }: ResponseCardProps) {
   const anchor = responseAnchorId(response.roundNumber, participant.id);
-  const body = useMemo(() => stripConfidence(response.content), [response.content]);
+  const role = response.role;
+  const body = useMemo(
+    () => (role ? stripRoundMarkers(response.content) : stripConfidence(response.content)),
+    [response.content, role],
+  );
+  const verdict = useMemo(
+    () => (role === "defender" ? parseDefenseVerdict(response.content) : null),
+    [response.content, role],
+  );
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(
@@ -114,13 +137,31 @@ export const ResponseCard = memo(function ResponseCard({
       style={{ borderLeftColor: participant.persona.color }}
     >
       <CardHeader participant={participant} roundLabel={roundLabel}>
-        <Badge title="Self-reported confidence">
-          <span className="sr-only">Confidence </span>
+        {role === "attacker" && <Badge tone="accent">Attacker</Badge>}
+        {role === "defender" &&
+          (verdict ? (
+            <Badge tone={VERDICT_TONE[verdict]} title="The verdict this seat ended its defense on">
+              {DEFENSE_LABELS[verdict]}
+            </Badge>
+          ) : (
+            <Badge title="The answer does not end on a VERDICT line">No verdict stated</Badge>
+          ))}
+        <Badge
+          title={
+            role === "attacker"
+              ? "How confident the attacker is that its attacks land (not counted in the score)"
+              : "Self-reported confidence"
+          }
+        >
+          <span className="sr-only">
+            {role === "attacker" ? "Attack confidence " : "Confidence "}
+          </span>
           {response.confidence}%
         </Badge>
       </CardHeader>
       <div className="prose-rt px-4 py-3">
-        <Markdown>{body || "…"}</Markdown>
+        {/* An attack block and a list of rulings are one field per line; keep the lines. */}
+        <Markdown>{keepLineBreaks(body, role) || "…"}</Markdown>
       </div>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 pb-3 text-[13px] tabular-nums text-fg-muted">
         {response.durationMs !== undefined && <span>{formatDuration(response.durationMs)}</span>}

@@ -132,6 +132,45 @@ describe("estimateRun — red team", () => {
     expect(est.estMinutes).toBe(2.5);
   });
 
+  it("charges each seat for what the protocol shows it, not for the whole transcript", () => {
+    const {
+      typicalOutputTokens: out,
+      contextFramingTokens: frame,
+      attackTokens: atk,
+      attackListLineTokens: line,
+    } = ESTIMATE_ASSUMPTIONS;
+    const resp = out + frame;
+    const est = estimateRun([mini, mini, mini], opts({ engine: "adversarial", rounds: 4 }));
+    // R1: three openings, no context.
+    const r1 = 3 * miniCost(350, out);
+    // R2: the attacker reads 2 openings; 2 defenders each read their opening and one attack.
+    const r2 = miniCost(350 + 2 * resp, out) + 2 * miniCost(350 + resp + atk, out);
+    // R3: positions are opening + latest statement; the attacker also reads 2 lines of earlier attacks.
+    const r3 = miniCost(350 + 4 * resp + 2 * line, out) + 2 * miniCost(350 + 2 * resp + atk, out);
+    // Final: 3 openings and 4 exchanges (attack + full reply) each.
+    const r4 = 3 * miniCost(350 + 3 * resp + 4 * (atk + resp), out);
+    // The estimator charges the average of each round's calls, rounded to whole tokens.
+    expect(est.estCostUSD.low).toBeCloseTo(r1 + r2 + r3 + r4, 6);
+  });
+
+  it("costs less than a debate of the same size, and the judge also reads the ledger", () => {
+    const panel = [mini, mini, mini, mini];
+    const red = estimateRun(panel, opts({ engine: "adversarial", rounds: 6 }));
+    const debate = estimateRun(panel, opts({ engine: "cvp", rounds: 6, earlyStop: false }));
+    expect(red.calls).toBe(debate.calls);
+    expect(red.estCostUSD.high).toBeLessThan(debate.estCostUSD.high);
+
+    const judged = { judgeEnabled: true, judgeModelId: "openai:gpt-4o-mini" };
+    const delta = (engine: "adversarial" | "cvp") =>
+      estimateRun(panel, opts({ engine, rounds: 6, earlyStop: false, ...judged })).estCostUSD.low -
+      estimateRun(panel, opts({ engine, rounds: 6, earlyStop: false })).estCostUSD.low;
+    // 3 targets × 4 attack rounds = 12 ledger entries on top of the final answers.
+    expect(delta("adversarial") - delta("cvp")).toBeCloseTo(
+      miniCost(12 * ESTIMATE_ASSUMPTIONS.attackTokens, 0),
+      8,
+    );
+  });
+
   it("handles a single round and a single participant", () => {
     expect(estimateRun([mini, mini], opts({ engine: "adversarial", rounds: 1 })).calls).toBe(2);
     const solo = estimateRun([mini], opts({ engine: "adversarial", rounds: 3 }));

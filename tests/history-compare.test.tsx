@@ -4,6 +4,7 @@ import type { Participant, SessionSnapshot } from "@/lib/types";
 import CompareRuns, { finalConfidences, matchParticipants } from "@/components/history/CompareRuns";
 import { MINUS } from "@/lib/format";
 import { FIXTURE_PARTICIPANTS, FIXTURE_SNAPSHOT, FIXTURE_SNAPSHOT_JURY } from "./fixtures/snapshot";
+import { LEGACY_RED_TEAM_SNAPSHOT, RED_TEAM_SNAPSHOT } from "./fixtures/red-team-snapshot";
 import { entryOf } from "./helpers/history";
 
 const T = new Date(2026, 8, 20, 9, 30).getTime();
@@ -105,6 +106,33 @@ describe("CompareRuns", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Close comparison" }));
     expect(onClose).toHaveBeenCalled();
+  });
+
+  it("compares what the stress test did when a run is a Red team run", () => {
+    const RED = entryOf(RED_TEAM_SNAPSHOT, {
+      id: "red",
+      savedAt: T + 2 * 86_400_000,
+      title: "Red",
+    });
+    const { unmount } = render(<CompareRuns a={CVP} b={RED} onClose={vi.fn()} />);
+    const stress = row(/Stress test/);
+    expect(stress.a).toHaveTextContent("No attack ledger");
+    expect(stress.b).toHaveTextContent("4 attacks · 2 landed · 1 partly landed · 1 missed");
+    unmount();
+
+    // A Red team run saved before attacks were recorded has none either.
+    const OLD = entryOf(LEGACY_RED_TEAM_SNAPSHOT, {
+      id: "old",
+      savedAt: T + 3 * 86_400_000,
+      title: "Old red",
+    });
+    render(<CompareRuns a={RED} b={OLD} onClose={vi.fn()} />);
+    expect(row(/Stress test/).b).toHaveTextContent("No attack ledger");
+  });
+
+  it("leaves the stress-test row out when neither run has a ledger", () => {
+    render(<CompareRuns a={CVP} b={JURY} onClose={vi.fn()} />);
+    expect(screen.queryByRole("rowheader", { name: /Stress test/ })).not.toBeInTheDocument();
   });
 
   it("always puts the older run in column A", () => {
