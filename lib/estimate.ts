@@ -24,14 +24,21 @@
 //     half of the current round ((N−1)/2 responses). Early stop can end
 //     the run after round 2 at the earliest (only when rounds ≥ 3), so
 //     minRounds = 2 with early stop, else the configured rounds.
-//   – Red team: rounds × participants. Round 1 parallel, rounds 2…R−1
-//     are one attacker (sees all prior rounds) then the defenders in
-//     parallel (prior rounds + the attack), final round parallel. The
-//     attacker rotates, so each participant is charged the average.
+//   – Red team: rounds × participants. Round 1 is parallel with no
+//     context. Rounds 2…R−1 are one attacker, then the other seats in
+//     parallel. A seat's position is shown as its opening plus, once it
+//     has defended, its latest statement. The attacker reads the other
+//     N−1 positions and one line per attack already filed; a defender
+//     reads its own position and the one attack on it (the quote and the
+//     argument are capped, ~450 tokens). The attacker rotates, so each
+//     participant is charged the average. The final round is parallel:
+//     every seat reads the N openings and every exchange (the attack and
+//     the reply in full), one exchange per defender per attack round.
 //   – Judge (if enabled with a model): +1 call reading the question and
-//     every final-round response. Claim extraction (if enabled): +1 call
-//     reading the final-round responses, on the judge model when the
-//     judge is on, else on the first participant's model.
+//     every final-round response, plus the attack ledger on a Red team
+//     run. Claim extraction (if enabled): +1 call reading the final-round
+//     responses, on the judge model when the judge is on, else on the
+//     first participant's model.
 // • Cost range: low = minRounds at 1,200 output tokens per call;
 //   high = maxRounds at the 1,500-token cap. Models with no entry in the
 //   pricing table count as $0 and are listed in `unpricedModels`.
@@ -49,6 +56,10 @@ export const ESTIMATE_ASSUMPTIONS = {
   maxOutputTokens: 1500,
   systemPromptTokens: 350,
   contextFramingTokens: 20,
+  /** A Red team attack as its target reads it: quote (≤400 chars), argument (≤1,200 chars), framing. */
+  attackTokens: 450,
+  /** One line of the attacker's "already attacked" list: the quote and how the target answered. */
+  attackListLineTokens: 130,
   secondsPerCall: 25,
 } as const;
 
@@ -125,16 +136,19 @@ function planRun(
   const calls: PlannedCall[] = [];
   let steps = 0;
 
-  const everyone = (contextResponses: number) => {
+  /** One call per participant; `extraTokens` is context that is not a whole response. */
+  const everyone = (contextResponses: number, extraTokens = 0) => {
     for (const p of participants) {
       calls.push({
         modelId: p.modelInfo.modelId,
         displayId: p.modelInfo.modelId,
-        input: Math.round(base + contextResponses * perResponse),
+        input: Math.round(base + contextResponses * perResponse + extraTokens),
         output: outputTokens,
       });
     }
   };
+  // Red team: one exchange (an attack and its reply) per defender per attack round.
+  const exchanges = options.engine === "adversarial" ? (n - 1) * Math.max(0, rounds - 2) : 0;
 
   if (options.engine === "blind-jury") {
     everyone(0);
@@ -150,14 +164,20 @@ function planRun(
     everyone(0); // round 1, parallel
     steps += 1;
     for (let r = 2; r < rounds; r++) {
-      const prior = (r - 1) * n;
-      // Attacker sees `prior`; each defender sees `prior + 1`. The attacker
-      // rotates, so charge each participant the average.
-      everyone(prior + (n - 1) / n);
+      // A position is the opening plus, from the second attack round on, the latest statement.
+      const blocks = r === 2 ? 1 : 2;
+      // The attacker reads N−1 positions and the list of attacks so far; each of
+      // the N−1 defenders reads its own position and one attack. The attacker
+      // rotates, so charge each participant the average of the N calls.
+      const attackerReads = (n - 1) * blocks;
+      const defendersRead = (n - 1) * blocks;
+      const extra = (r - 2) * (n - 1) * A.attackListLineTokens + (n - 1) * A.attackTokens;
+      everyone((attackerReads + defendersRead) / n, extra / n);
       steps += n > 1 ? 2 : 1;
     }
     if (rounds >= 2) {
-      everyone((rounds - 1) * n); // final synthesis, parallel
+      // Final synthesis, parallel: every opening, then every exchange.
+      everyone(n + exchanges, exchanges * A.attackTokens);
       steps += 1;
     }
   } else {
@@ -177,7 +197,8 @@ function planRun(
     calls.push({
       modelId: judgeId,
       displayId: bareModelId(judgeId),
-      input: Math.round(base + n * perResponse),
+      // A Red team judge also reads the ledger: one entry per attack.
+      input: Math.round(base + n * perResponse + exchanges * A.attackTokens),
       output: outputTokens,
     });
     steps += 1;

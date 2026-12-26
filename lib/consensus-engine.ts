@@ -8,9 +8,11 @@
 // Engines:
 //   cvp          — Consensus Validation Protocol (multi-round debate)
 //   blind-jury   — Parallel independent responses + judge synthesis
-//   adversarial  — Adversarial Red Team: rotating attacker stress-tests
-//                  the others; defenders respond; final post-stress
-//                  synthesis
+//   adversarial  — Adversarial Red Team: a rotating attacker files one
+//                  quoted attack per other seat; the targets concede or
+//                  rebut; the uninvolved seats rule in the final round.
+//                  The protocol (prompts, parsers, attack ledger) is in
+//                  ./red-team; this file only drives its rounds.
 //
 // Protocol primitives come from ai-consensus-core: the round prompts,
 // confidence parsing, consensus score, disagreement detection, judge
@@ -51,12 +53,33 @@ import type {
   Disagreement,
   JudgeResult,
   ClaimDigest,
+  RedTeamRole,
   TokenUsage,
 } from "./types";
 import { createVercelCaller } from "./core-caller";
 import { findResolvedModel } from "./providers";
 import { JUDGE_PERSONA } from "./personas";
 import { addUsage, estimateCost, ZERO_USAGE } from "./pricing";
+import {
+  buildAttackerSystemPrompt,
+  buildAttackerUserPrompt,
+  buildDefenderSystemPrompt,
+  buildDefenderUserPrompt,
+  buildFinalSystemPrompt,
+  buildFinalUserPrompt,
+  buildOpeningSystemPrompt,
+  buildRedTeamJudgeUserPrompt,
+  emptyLedger,
+  fileAttacks,
+  formatLedgerTally,
+  markRoundUnparsed,
+  pickAttackerIndex,
+  recordDefenses,
+  recordRulings,
+  RED_TEAM_JUDGE_SYSTEM_PROMPT,
+  rulingIdsFor,
+  summarizeLedger,
+} from "./red-team";
 
 export { CostCapExceededError, parseClaimsJSON, shuffle };
 
@@ -151,112 +174,6 @@ IMPORTANT: End your response with a line in exactly this format:
 CONFIDENCE: [number 0-100]`;
 }
 
-// ── Adversarial Red Team prompt builders ───────────────────
-
-function buildAdversarialInitialPrompt(persona: string, totalRounds: number): string {
-  return `${persona}
-
-This is Round 1/${totalRounds} of an ADVERSARIAL RED TEAM debate.
-
-In this protocol, every subsequent round designates one participant as the ATTACKER who will pick apart the others' positions. Your job in this round is to lay out the strongest, most defensible version of your position, anticipating that it will be attacked. Be specific: state the load-bearing claims explicitly so they can be challenged.
-
-IMPORTANT: End your response with a line in exactly this format:
-CONFIDENCE: [number 0-100]`;
-}
-
-function buildAdversarialAttackerPrompt(
-  _persona: string,
-  roundNumber: number,
-  totalRounds: number,
-  previousResponses: RoundResponse[],
-): string {
-  const context = previousResponses
-    .map((r) => `[Participant ${r.participantId} | Confidence: ${r.confidence}%]\n${r.content}`)
-    .join("\n\n---\n\n");
-  // The attacker prompt deliberately does NOT prepend the participant's
-  // persona — for this round the participant is acting as a neutral red
-  // teamer with no opinion on the underlying question. This is the
-  // strongest reliable way to flip a persona stance in smaller models;
-  // a polite "your role overrides…" sentence is too weak.
-  return `You are a neutral RED TEAM ATTACKER. You have NO opinion on the underlying question and your normal persona is suspended for this round only.
-
-This is Round ${roundNumber}/${totalRounds} of an ADVERSARIAL RED TEAM debate. Your sole job is to expose the WEAKEST load-bearing claim in the prior statements and demolish it.
-
-Begin your response with: "Attacking claim: <verbatim quote>" and then explain — in technical, evidence-grounded terms — why that claim cannot survive scrutiny. After the primary attack, list 1–3 secondary weaknesses across the other participants. Do not propose your own position. Do not be stylistic. Do not be polite.
-
-CONFIDENCE on this round measures how confident you are that the attack lands — NOT your belief in any underlying view. (For scoring purposes, the engine treats your number as out-of-band and excludes it from the round's consensus calculation.)
-
---- POSITIONS TO ATTACK ---
-${context}
---- END POSITIONS ---
-
-IMPORTANT: End your response with a line in exactly this format:
-CONFIDENCE: [number 0-100]`;
-}
-
-function buildAdversarialDefenderPrompt(
-  persona: string,
-  roundNumber: number,
-  totalRounds: number,
-  attackerResponse: RoundResponse,
-  previousResponses: RoundResponse[],
-): string {
-  const attackBlock = `[ATTACKER ${attackerResponse.participantId} | Attack-confidence: ${attackerResponse.confidence}%]\n${attackerResponse.content}`;
-  const priorContext = previousResponses
-    .map((r) => `[Participant ${r.participantId} | Confidence: ${r.confidence}%]\n${r.content}`)
-    .join("\n\n---\n\n");
-
-  return `${persona}
-
-This is Round ${roundNumber}/${totalRounds} of an ADVERSARIAL RED TEAM debate. You are a DEFENDER this round.
-
-The ATTACKER has just challenged the participants' positions. Your job is to address the attack head-on: concede points that genuinely landed, defend points where the attack misses, and update your overall position accordingly. Do not retreat to vague generalities; engage with the specific claims the attacker raised. You are answering in parallel with other defenders — do NOT reference what other defenders are saying this round, only the attack itself and the prior rounds.
-
---- THIS ROUND'S ATTACK ---
-${attackBlock}
-
---- PRIOR ROUNDS ---
-${priorContext || "(none)"}
---- END CONTEXT ---
-
-CONFIDENCE on this round measures your updated confidence in YOUR position after taking the attack into account.
-
-IMPORTANT: End your response with a line in exactly this format:
-CONFIDENCE: [number 0-100]`;
-}
-
-function buildAdversarialFinalPrompt(
-  persona: string,
-  roundNumber: number,
-  totalRounds: number,
-  previousResponses: RoundResponse[],
-): string {
-  const context = previousResponses
-    .map((r) => `[Participant ${r.participantId} | Confidence: ${r.confidence}%]\n${r.content}`)
-    .join("\n\n---\n\n");
-  return `${persona}
-
-This is Round ${roundNumber}/${totalRounds} of an ADVERSARIAL RED TEAM debate. This is the FINAL POST-STRESS SYNTHESIS round.
-
-Your position has been attacked across the prior rounds. State your final, post-stress position. Be explicit about: which attacks landed and changed your view, which attacks missed and why, and what conditional caveats you now attach to your conclusion that you would not have attached before stress-testing.
-
---- DEBATE TRANSCRIPT ---
-${context}
---- END TRANSCRIPT ---
-
-IMPORTANT: End your response with a line in exactly this format:
-CONFIDENCE: [number 0-100]`;
-}
-
-/** Pick the attacker for a given round in the adversarial engine.
- *  Round 2 → participant[0], Round 3 → participant[1], etc. Round-robin
- *  rotation so every participant gets to attack at least once when
- *  totalRounds-1 ≥ participants.length. */
-export function pickAttackerIndex(round: number, participantCount: number): number {
-  if (participantCount <= 0) return 0;
-  return (round - 2) % participantCount;
-}
-
 function buildJudgeContext(finalResponses: RoundResponse[], participants: Participant[]): string {
   return buildJudgeUserPrompt({
     finalResponses: finalResponses.map(toCoreResponse),
@@ -300,6 +217,8 @@ async function streamParticipant(
   round: number,
   emit: (event: ConsensusEvent) => void,
   signal?: AbortSignal,
+  /** Red team stress rounds: what this seat is doing, recorded on the response. */
+  role?: RedTeamRole,
 ): Promise<RoundResponse> {
   emit({ type: "participant-start", participantId: participant.id, round });
 
@@ -360,6 +279,7 @@ async function streamParticipant(
     durationMs,
     usage,
     error: errorMessage,
+    ...(role ? { role } : {}),
   };
 
   emit({
@@ -371,6 +291,7 @@ async function streamParticipant(
     usage,
     durationMs,
     error: errorMessage,
+    ...(role ? { role } : {}),
   });
 
   return response;
@@ -385,6 +306,11 @@ async function runJudge(
   userPrompt: string,
   emit: (event: ConsensusEvent) => void,
   signal?: AbortSignal,
+  /**
+   * Replace the judge's prompts (Red team: a judge that reads the attack
+   * ledger). `user` receives the formatted final-round responses.
+   */
+  brief?: { system: string; user: (finalBlock: string) => string },
 ): Promise<JudgeResult> {
   const resolved = findResolvedModel(judgeModelId);
   if (!resolved) {
@@ -393,11 +319,14 @@ async function runJudge(
 
   emit({ type: "judge-start", modelId: resolved.modelId, providerName: resolved.providerName });
 
-  const context = buildJudgeContext(finalResponses, participants);
-  const system = buildJudgeSystemPrompt({
-    judgeSystemPrompt: JUDGE_PERSONA.systemPrompt,
-    question: userPrompt,
-  });
+  const finalBlock = buildJudgeContext(finalResponses, participants);
+  const context = brief ? brief.user(finalBlock) : finalBlock;
+  const system = brief
+    ? brief.system
+    : buildJudgeSystemPrompt({
+        judgeSystemPrompt: JUDGE_PERSONA.systemPrompt,
+        question: userPrompt,
+      });
 
   let content = "";
   let usage: TokenUsage | undefined;
@@ -436,6 +365,7 @@ async function runJudge(
     majorityPosition: extractJudgeSection(content, "Majority Position"),
     minorityPositions: extractJudgeSection(content, "Minority Positions"),
     unresolvedDisputes: extractJudgeSection(content, "Unresolved Disputes"),
+    ...(brief ? { stressVerdict: extractJudgeSection(content, "Stress Test Verdict") } : {}),
     usage,
   };
   emit({ type: "judge-end", result });
@@ -732,6 +662,7 @@ async function runAdversarialConsensus(
 ): Promise<number> {
   const totalRounds = options.rounds;
   const allResponses: RoundResponse[] = [];
+  let ledger = emptyLedger();
   let runningCostUSD = 0;
 
   // Round 1 — initial parallel positions
@@ -746,7 +677,7 @@ async function runAdversarialConsensus(
     participants.map((p) =>
       streamParticipant(
         p,
-        buildAdversarialInitialPrompt(p.persona.systemPrompt, totalRounds),
+        buildOpeningSystemPrompt(p.persona.systemPrompt, totalRounds),
         prompt,
         1,
         emit,
@@ -763,8 +694,10 @@ async function runAdversarialConsensus(
   if (r1Disagreements.length > 0) {
     emit({ type: "disagreements", round: 1, disagreements: r1Disagreements });
   }
+  let lastScore = r1Score;
 
-  // Rounds 2..N-1 — stress test rounds (one attacker, rest defend)
+  // Rounds 2..N-1 — stress rounds: one attacker files one attack per other
+  // seat, then the attacked seats answer in parallel.
   // For totalRounds == 1 we are done after R1.
   // For totalRounds == 2 the only "extra" round becomes the final synthesis.
   for (let round = 2; round < totalRounds; round++) {
@@ -781,52 +714,69 @@ async function runAdversarialConsensus(
       label: `Stress Test — Attacker: ${attacker.persona.name}`,
     });
 
-    const previousResponses = allResponses.filter((r) => r.roundNumber < round);
-    const roundResponses: RoundResponse[] = [];
-
-    // Attacker speaks first
+    // The attacker reads its targets' own statements (never its own, never
+    // earlier attacks dressed up as positions) and the attacks already filed.
+    const priorResponses = allResponses.slice();
     const attackerResponse = await streamParticipant(
       attacker,
-      buildAdversarialAttackerPrompt(
-        attacker.persona.systemPrompt,
-        round,
-        totalRounds,
-        previousResponses,
-      ),
-      prompt,
+      buildAttackerSystemPrompt(round, totalRounds, defenders.length),
+      buildAttackerUserPrompt({ question: prompt, defenders, priorResponses, ledger, round }),
       round,
       emit,
       signal,
+      "attacker",
     );
-    roundResponses.push(attackerResponse);
+    allResponses.push(attackerResponse);
 
-    // Defenders respond IN PARALLEL — each sees only the attacker and
-    // prior rounds, never other defenders this round. This matches the
-    // anti-anchoring philosophy of CVP's blind round 1 and the parallel
-    // final synthesis below.
+    if (attackerResponse.error) {
+      // Nothing to answer: skip the defenders instead of paying them to
+      // reply to an error message. The score carries over unchanged.
+      ledger = markRoundUnparsed(ledger, round, attacker.id);
+      emit({ type: "attack-ledger", ledger });
+      runningCostUSD += sumResponseCost([attackerResponse]);
+      enforceCostCap(runningCostUSD, options.costCapUSD);
+      emit({ type: "round-end", round, consensusScore: lastScore });
+      continue;
+    }
+
+    ledger = fileAttacks(ledger, {
+      round,
+      attacker,
+      defenders,
+      content: attackerResponse.content,
+      priorResponses,
+    });
+    emit({ type: "attack-ledger", ledger });
+
+    // Defenders respond IN PARALLEL — each sees its own position and the
+    // attack aimed at it, never another defender's reply.
     if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
     const defenderResponses = await Promise.all(
       defenders.map((defender) =>
         streamParticipant(
           defender,
-          buildAdversarialDefenderPrompt(
-            defender.persona.systemPrompt,
+          buildDefenderSystemPrompt(defender.persona.systemPrompt, round, totalRounds),
+          buildDefenderUserPrompt({
+            question: prompt,
+            defender,
+            attacker,
+            attack: ledger.attacks.find((a) => a.round === round && a.targetId === defender.id),
+            attackerContent: attackerResponse.content,
+            priorResponses,
             round,
-            totalRounds,
-            attackerResponse,
-            previousResponses,
-          ),
-          prompt,
+          }),
           round,
           emit,
           signal,
+          "defender",
         ),
       ),
     );
-    roundResponses.push(...defenderResponses);
+    allResponses.push(...defenderResponses);
+    ledger = recordDefenses(ledger, round, defenderResponses);
+    emit({ type: "attack-ledger", ledger });
 
-    allResponses.push(...roundResponses);
-    runningCostUSD += sumResponseCost(roundResponses);
+    runningCostUSD += sumResponseCost([attackerResponse, ...defenderResponses]);
     enforceCostCap(runningCostUSD, options.costCapUSD);
 
     // The attacker's confidence measures attack-success, not belief in a
@@ -835,6 +785,7 @@ async function runAdversarialConsensus(
     // rounds. This keeps the (avg - 0.5*stddev) interpretation
     // consistent across rounds and engines.
     const score = calculateConsensusScore(defenderResponses);
+    lastScore = score;
     emit({ type: "round-end", round, consensusScore: score });
     const disagreements = detectDisagreements(round, defenderResponses, participants);
     if (disagreements.length > 0) {
@@ -842,7 +793,8 @@ async function runAdversarialConsensus(
     }
   }
 
-  // Final round — post-stress synthesis (every participant in parallel)
+  // Final round — every participant in parallel: rule on the exchanges it
+  // took no part in, then state its post-stress position.
   // Skip if totalRounds == 1 (everything was Round 1).
   let finalRoundResponses: RoundResponse[] = r1;
   let finalRoundNumber = 1;
@@ -855,13 +807,24 @@ async function runAdversarialConsensus(
       roundType: "synthesis",
       label: "Post-Stress Final Synthesis",
     });
-    const previous = allResponses.filter((r) => r.roundNumber < finalRound);
+    const priorResponses = allResponses.slice();
     finalRoundResponses = await Promise.all(
       participants.map((p) =>
         streamParticipant(
           p,
-          buildAdversarialFinalPrompt(p.persona.systemPrompt, finalRound, totalRounds, previous),
-          prompt,
+          buildFinalSystemPrompt(
+            p.persona.systemPrompt,
+            finalRound,
+            totalRounds,
+            rulingIdsFor(p.id, ledger),
+          ),
+          buildFinalUserPrompt({
+            question: prompt,
+            participant: p,
+            participants,
+            priorResponses,
+            ledger,
+          }),
           finalRound,
           emit,
           signal,
@@ -869,6 +832,10 @@ async function runAdversarialConsensus(
       ),
     );
     allResponses.push(...finalRoundResponses);
+    if (ledger.attacks.length > 0) {
+      ledger = recordRulings(ledger, finalRoundResponses);
+      emit({ type: "attack-ledger", ledger });
+    }
     runningCostUSD += sumResponseCost(finalRoundResponses);
     enforceCostCap(runningCostUSD, options.costCapUSD);
     const score = calculateConsensusScore(finalRoundResponses);
@@ -883,6 +850,7 @@ async function runAdversarialConsensus(
   const finalScore = calculateConsensusScore(finalRoundResponses);
 
   if (options.judgeEnabled && options.judgeModelId) {
+    // The judge of a stress test reads the ledger, not only the last round.
     const judge = await runJudge(
       options.judgeModelId,
       finalRoundResponses,
@@ -890,6 +858,11 @@ async function runAdversarialConsensus(
       prompt,
       emit,
       signal,
+      {
+        system: RED_TEAM_JUDGE_SYSTEM_PROMPT,
+        user: (finalBlock) =>
+          buildRedTeamJudgeUserPrompt({ question: prompt, ledger, participants, finalBlock }),
+      },
     );
     runningCostUSD += judge.usage?.estimatedCostUSD ?? 0;
     enforceCostCap(runningCostUSD, options.costCapUSD);
@@ -910,10 +883,11 @@ async function runAdversarialConsensus(
     }
   }
 
+  const tally = formatLedgerTally(summarizeLedger(ledger, participants));
   emit({
     type: "consensus-complete",
     finalScore,
-    summary: `Adversarial Red Team completed ${finalRoundNumber} round${finalRoundNumber !== 1 ? "s" : ""} with ${participants.length} participants. Final post-stress consensus score: ${finalScore}%.`,
+    summary: `Adversarial Red Team completed ${finalRoundNumber} round${finalRoundNumber !== 1 ? "s" : ""} with ${participants.length} participants. ${tally}. Final post-stress consensus score: ${finalScore}%.`,
     roundsCompleted: finalRoundNumber,
   });
 
@@ -938,6 +912,8 @@ export async function runConsensus(
   }
 }
 
+export { pickAttackerIndex };
+
 // ── Exports for tests ──────────────────────────────────────
 
 export const __testing = {
@@ -950,10 +926,6 @@ export const __testing = {
   buildRoundSystemPrompt,
   buildBlindJurorSystemPrompt,
   buildJudgeContext,
-  buildAdversarialInitialPrompt,
-  buildAdversarialAttackerPrompt,
-  buildAdversarialDefenderPrompt,
-  buildAdversarialFinalPrompt,
   pickAttackerIndex,
   parseClaimsJSON,
   pickClaimExtractorModelId,

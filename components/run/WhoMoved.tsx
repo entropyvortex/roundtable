@@ -26,13 +26,16 @@ export interface Move {
 
 /**
  * Per-participant first→last confidence from `rounds[*].responses`
- * (errored answers excluded), sorted by |delta| descending. Ties and
- * participants without a delta keep panel order.
+ * (errored answers and Red team attacker turns excluded: an attacker's
+ * number rates its attacks, not its position), sorted by |delta|
+ * descending. Ties and participants without a delta keep panel order.
  */
 export function computeMoves(participants: Participant[], rounds: ConsensusRound[]): Move[] {
   const moves = participants.map((participant): Move => {
     const answers = rounds.flatMap((r) => {
-      const res = r.responses.find((x) => x.participantId === participant.id && !x.error);
+      const res = r.responses.find(
+        (x) => x.participantId === participant.id && !x.error && x.role !== "attacker",
+      );
       return res ? [{ round: r.number, confidence: res.confidence }] : [];
     });
     const first = answers[0];

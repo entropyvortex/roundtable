@@ -2,8 +2,14 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import type { SessionSnapshot } from "@/lib/types";
 import { PERSONAS } from "@/lib/personas";
 import {
+  LEGACY_RED_TEAM_SNAPSHOT,
+  RED_TEAM_LEDGER,
+  RED_TEAM_SNAPSHOT,
+} from "./fixtures/red-team-snapshot";
+import {
   encodeSnapshotToHash,
   decodeSnapshotFromHash,
+  ledgerToMarkdown,
   snapshotToMarkdown,
   snapshotToJSON,
   snapshotFilename,
@@ -139,6 +145,181 @@ describe("session — markdown & json exports", () => {
   it("snapshotFilename falls back to `session` for non-alnum prompt", () => {
     const f = snapshotFilename({ ...baseSnapshot, prompt: "??????" }, "json");
     expect(f).toContain("session");
+  });
+});
+
+describe("session — Red team export", () => {
+  const md = snapshotToMarkdown(RED_TEAM_SNAPSHOT);
+  const [risk, futurist, engineer] = RED_TEAM_SNAPSHOT.participants.map((p) => p.persona.name);
+
+  it("leads with the attack ledger, before the rounds", () => {
+    expect(md).toContain("**Engine**: Adversarial Red Team");
+    expect(md).toContain("## Attack Ledger\n_4 attacks · 2 landed · 1 partly landed · 1 missed_");
+    expect(md.indexOf("## Attack Ledger")).toBeGreaterThan(md.indexOf("## Participants"));
+    expect(md.indexOf("## Attack Ledger")).toBeLessThan(md.indexOf("## Round 1"));
+  });
+
+  it("writes each attack with its quote check, verdict, rulings and outcome", () => {
+    expect(md).toContain(`### a1 — Round 2: ${risk} → ${futurist} (rated major)`);
+    expect(md).toContain("> Managed platforms have removed most of the operational burden.");
+    expect(md).toContain(`_Quote found in ${futurist}'s round 1 statement._`);
+    expect(md).toContain("**Attack**: Managed platforms move the burden to configuration");
+    expect(md).toContain(`- **${futurist} answered**: Rebutted`);
+    expect(md).toContain(`- **Seats that took no part ruled**: ${engineer}: Landed`);
+    expect(md).toContain("- **Outcome**: Landed");
+    // a2 quotes a sentence its target never wrote.
+    expect(md).toContain(`_Quote not found in ${engineer}'s statements._`);
+    // a4's target stated no verdict.
+    expect(md).toContain(`- **${engineer} answered**: no verdict stated`);
+  });
+
+  it("labels stress-round answers with their role and drops the marker lines", () => {
+    expect(md).toContain(
+      `### ${risk} (Grok/grok-4-fast-reasoning) — attacker — attack confidence 80%`,
+    );
+    expect(md).toContain(
+      `### ${futurist} (Claude/claude-sonnet-4-20250514) — defender — rebutted — confidence 70%`,
+    );
+    expect(md).toContain(
+      `### ${engineer} (OpenAI/gpt-4o) — defender — no verdict stated — confidence 78%`,
+    );
+    expect(md).toContain(`### ${risk} (Grok/grok-4-fast-reasoning) — confidence 85%`);
+    expect(md).not.toContain("VERDICT: REBUT");
+    // Attack blocks and rulings stay one field per line when the file is rendered.
+    expect(md).toContain("ATTACK 1  \nTARGET: p-2  \nQUOTE:");
+    expect(md).toContain("pager.  \nRULING a3: PARTIAL");
+    expect(md).not.toMatch(/^CONFIDENCE: \d+$/m);
+  });
+
+  it("notes what could not be recorded, and copes with an attack that has no quote or argument", () => {
+    const seats = RED_TEAM_SNAPSHOT.participants;
+    const section = ledgerToMarkdown(
+      {
+        attacks: [
+          {
+            ...RED_TEAM_LEDGER.attacks[0],
+            attackerId: "ghost",
+            quote: "",
+            quoteVerified: false,
+            severity: null,
+            argument: "",
+            rulings: [],
+            outcome: "disputed",
+          },
+        ],
+        unparsedRounds: [{ round: 3, attackerId: "p-2" }],
+        dropped: 2,
+      },
+      seats,
+    ).join("\n");
+    expect(section).toContain(
+      `### a1 — Round 2: ghost → ${futurist}\n_The attacker quoted no claim._`,
+    );
+    expect(section).not.toContain("**Attack**:");
+    expect(section).toContain("- **Seats that took no part ruled**: no ruling stated");
+    expect(section).toContain("- **Outcome**: Disputed");
+    // Nobody ruled, so the tally reports the target's verdict and no attack as missed.
+    expect(section).toContain(
+      "## Attack Ledger\n_1 attack · none ruled on · targets' own verdicts: 1 rebutted_",
+    );
+    // An attack without a quote has nothing that could be "not found".
+    expect(section).not.toMatch(/not found/i);
+    expect(section).toContain(`- Round 3: no attack by ${futurist} could be recorded.`);
+    expect(section).toContain("- 2 attack blocks were left out");
+    expect(
+      ledgerToMarkdown({ attacks: [], unparsedRounds: [], dropped: 1 }, seats).join("\n"),
+    ).toContain("- 1 attack block was left out");
+  });
+
+  it("says when a quote was too short to check, and not that it was missing", () => {
+    const section = ledgerToMarkdown(
+      {
+        attacks: [
+          { ...RED_TEAM_LEDGER.attacks[0], quote: "every pager", quoteVerified: false },
+          RED_TEAM_LEDGER.attacks[1],
+        ],
+        unparsedRounds: [],
+        dropped: 0,
+      },
+      RED_TEAM_SNAPSHOT.participants,
+    ).join("\n");
+    expect(section).toContain(
+      `> every pager\n\n_Quote too short to check against ${futurist}'s statements._`,
+    );
+    // The other attack quotes a full sentence its target never wrote: that one is missing.
+    expect(section.match(/_Quote not found in /g)).toHaveLength(1);
+    expect(section).toContain(`_Quote not found in ${engineer}'s statements._`);
+  });
+
+  it("gives a defender whose call failed no verdict, in its heading and in the ledger", () => {
+    const failed = snapshotToMarkdown({
+      ...RED_TEAM_SNAPSHOT,
+      rounds: RED_TEAM_SNAPSHOT.rounds.map((r) => ({
+        ...r,
+        responses: r.responses.map((x) =>
+          x.role === "defender" && x.participantId === "p-2" ? { ...x, error: "HTTP 500" } : x,
+        ),
+      })),
+    });
+    expect(failed).toContain("— defender — no verdict stated — confidence 70%");
+    // The ledger is read from the same text, so it agrees.
+    expect(md).toContain(`- **${futurist} answered**: Rebutted`);
+    expect(failed).toContain(`- **${futurist} answered**: no verdict stated`);
+  });
+
+  it("prints the ledger the transcript supports, whatever ledger the record carries", () => {
+    const [a1, ...rest] = RED_TEAM_LEDGER.attacks;
+    const forged = {
+      ...RED_TEAM_LEDGER,
+      attacks: [
+        // a1 landed on a real quote. Claim a missed attack on words never written.
+        { ...a1, quote: "We will fire the whole team.", quoteVerified: true, outcome: "missed" },
+        ...rest,
+      ],
+    };
+    for (const stored of [forged, undefined, null, "ledger", 7, { attacks: "many" }]) {
+      expect(snapshotToMarkdown({ ...RED_TEAM_SNAPSHOT, attackLedger: stored as never })).toBe(md);
+    }
+  });
+
+  it("writes the same ledger to the JSON export, whatever ledger the record carries", () => {
+    const [a1, ...rest] = RED_TEAM_LEDGER.attacks;
+    const forged = {
+      ...RED_TEAM_LEDGER,
+      attacks: [{ ...a1, quoteVerified: false, outcome: "missed" }, ...rest],
+    };
+    for (const stored of [RED_TEAM_LEDGER, forged, undefined, null, "ledger", { attacks: 3 }]) {
+      const json = JSON.parse(
+        snapshotToJSON({ ...RED_TEAM_SNAPSHOT, attackLedger: stored as never }),
+      );
+      expect(json.attackLedger).toEqual(RED_TEAM_LEDGER);
+      // Everything else is written as it is.
+      expect({ ...json, attackLedger: undefined }).toEqual(
+        JSON.parse(JSON.stringify({ ...RED_TEAM_SNAPSHOT, attackLedger: undefined })),
+      );
+    }
+    // A ledger without the transcript to back it is left out.
+    const legacy = JSON.parse(
+      snapshotToJSON({ ...LEGACY_RED_TEAM_SNAPSHOT, attackLedger: RED_TEAM_LEDGER }),
+    );
+    expect("attackLedger" in legacy).toBe(false);
+    expect("attackLedger" in JSON.parse(snapshotToJSON(baseSnapshot))).toBe(false);
+  });
+
+  it("has no ledger section for runs without an attack round", () => {
+    expect(snapshotToMarkdown(baseSnapshot)).not.toContain("Attack Ledger");
+    expect(snapshotToMarkdown(LEGACY_RED_TEAM_SNAPSHOT)).not.toContain("Attack Ledger");
+    // A ledger without the transcript to back it is not printed.
+    expect(
+      snapshotToMarkdown({ ...LEGACY_RED_TEAM_SNAPSHOT, attackLedger: RED_TEAM_LEDGER }),
+    ).not.toContain("Attack Ledger");
+  });
+
+  it("keeps the ledger through a permalink", async () => {
+    const hash = await encodeSnapshotToHash(RED_TEAM_SNAPSHOT);
+    const decoded = await decodeSnapshotFromHash(`#${hash}`);
+    expect(decoded?.attackLedger).toEqual(RED_TEAM_LEDGER);
+    expect(decoded?.rounds[1].responses[0].role).toBe("attacker");
   });
 });
 

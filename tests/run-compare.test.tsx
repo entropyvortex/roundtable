@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, within, fireEvent } from "@testing-library/react";
 import { useArenaStore } from "@/lib/store";
 import { FIXTURE_SNAPSHOT, FIXTURE_SNAPSHOT_JURY } from "./fixtures/snapshot";
+import { RED_TEAM_SNAPSHOT } from "./fixtures/red-team-snapshot";
 import { resetStore } from "./helpers/store";
 import CompareEngines from "@/components/run/CompareEngines";
 import type { SessionSnapshot } from "@/lib/types";
@@ -55,6 +56,19 @@ describe("CompareEngines", () => {
 
     fireEvent.click(within(jury).getByRole("button", { name: "Open Blind jury run" }));
     expect(onOpen).toHaveBeenCalledWith(FIXTURE_SNAPSHOT_JURY);
+  });
+
+  it("adds the attack tally to a Red team row, and only there", () => {
+    const s = useArenaStore.getState();
+    s.startSweep(["cvp", "adversarial"]);
+    s.pushSweepResult(FIXTURE_SNAPSHOT);
+    s.pushSweepResult(RED_TEAM_SNAPSHOT);
+    render(<CompareEngines onOpenSnapshot={vi.fn()} />);
+    const [cvp, red] = bodyRows();
+    expect(within(cvp).getByRole("rowheader")).toHaveTextContent(/^Debate \(CVP\)$/);
+    expect(within(red).getByRole("rowheader")).toHaveTextContent(
+      "Red team4 attacks · 2 landed · 1 partly landed · 1 missed",
+    );
   });
 
   it("shows running, queued and stopped engines as status rows", () => {

@@ -1,7 +1,12 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { useArenaStore, DEFAULT_OPTIONS } from "@/lib/store";
 import { PERSONAS } from "@/lib/personas";
-import type { ModelInfo, SessionSnapshot } from "@/lib/types";
+import type { AttackLedger, ModelInfo, SessionSnapshot } from "@/lib/types";
+import {
+  LEGACY_RED_TEAM_SNAPSHOT,
+  RED_TEAM_LEDGER,
+  RED_TEAM_SNAPSHOT,
+} from "./fixtures/red-team-snapshot";
 
 const mockModel: ModelInfo = {
   id: "test:model-1",
@@ -442,5 +447,129 @@ describe("ArenaStore", () => {
       expect(s.finalScore).toBe(75);
       expect(s.rounds).toHaveLength(1);
     });
+  });
+});
+
+describe("ArenaStore — Red team attack ledger", () => {
+  beforeEach(() => {
+    useArenaStore.getState().reset();
+    useArenaStore.setState({ participants: [], prompt: "", options: { ...DEFAULT_OPTIONS } });
+  });
+
+  const ledger: AttackLedger = {
+    attacks: [RED_TEAM_LEDGER.attacks[0]],
+    unparsedRounds: [],
+    dropped: 0,
+  };
+
+  it("starts empty, takes the ledger the engine sends, and is cleared by a new run and by reset", () => {
+    const store = useArenaStore.getState();
+    expect(useArenaStore.getState().attackLedger).toBeNull();
+    store.startConsensus("adversarial");
+    store.setAttackLedger(ledger);
+    expect(useArenaStore.getState().attackLedger).toBe(ledger);
+    // Each `attack-ledger` event replaces the previous one.
+    store.setAttackLedger(RED_TEAM_LEDGER);
+    expect(useArenaStore.getState().attackLedger?.attacks).toHaveLength(4);
+
+    store.startConsensus("adversarial");
+    expect(useArenaStore.getState().attackLedger).toBeNull();
+    store.setAttackLedger(ledger);
+    store.reset();
+    expect(useArenaStore.getState().attackLedger).toBeNull();
+  });
+
+  it("records a stress-round role on the response, and none otherwise", () => {
+    const store = useArenaStore.getState();
+    store.startConsensus("adversarial");
+    store.startRound(2, "counterarguments", "Stress Test");
+    store.completeParticipantRound("p-1", 2, 80, "attack", undefined, 10, undefined, "attacker");
+    store.completeParticipantRound("p-2", 2, 60, "defense", undefined, 10, undefined, "defender");
+    store.completeParticipantRound("p-3", 2, 50, "plain");
+    const responses = useArenaStore.getState().rounds[0].responses;
+    expect(responses.map((r) => r.role)).toEqual(["attacker", "defender", undefined]);
+    expect(responses[2]).not.toHaveProperty("role");
+  });
+
+  it("puts the ledger in the snapshot only when there is one", () => {
+    useArenaStore.getState().startConsensus("adversarial");
+    expect(useArenaStore.getState().getSnapshot()).not.toHaveProperty("attackLedger");
+    useArenaStore.getState().setAttackLedger(ledger);
+    expect(useArenaStore.getState().getSnapshot().attackLedger).toEqual(ledger);
+  });
+
+  it("round-trips a Red team run through a snapshot", () => {
+    useArenaStore.getState().loadSnapshot(RED_TEAM_SNAPSHOT);
+    const s = useArenaStore.getState();
+    expect(s.attackLedger).toEqual(RED_TEAM_LEDGER);
+    expect(s.runOptions?.engine).toBe("adversarial");
+    expect(s.getSnapshot().attackLedger).toEqual(RED_TEAM_LEDGER);
+    expect(s.rounds[1].responses[0].role).toBe("attacker");
+  });
+
+  it("computes the ledger from the transcript when a run is loaded, with or without a stored copy", () => {
+    const { attackLedger: _stored, ...bare } = RED_TEAM_SNAPSHOT;
+    useArenaStore.getState().loadSnapshot(bare);
+    expect(useArenaStore.getState().attackLedger).toEqual(RED_TEAM_LEDGER);
+    useArenaStore.getState().loadSnapshot({ ...bare, attackLedger: null });
+    expect(useArenaStore.getState().attackLedger).toEqual(RED_TEAM_LEDGER);
+  });
+
+  it("has no ledger for a Red team run saved before attacks were recorded", () => {
+    useArenaStore.getState().loadSnapshot(LEGACY_RED_TEAM_SNAPSHOT);
+    expect(useArenaStore.getState().attackLedger).toBeNull();
+    // A ledger that arrives without the transcript to back it is not shown either.
+    useArenaStore
+      .getState()
+      .loadSnapshot({ ...LEGACY_RED_TEAM_SNAPSHOT, attackLedger: RED_TEAM_LEDGER });
+    expect(useArenaStore.getState().attackLedger).toBeNull();
+  });
+
+  it("does not read the ledger an edited permalink carries", () => {
+    const forged = {
+      ...RED_TEAM_SNAPSHOT,
+      attackLedger: {
+        attacks: [
+          // a2's quote is not in p-3's text; the permalink claims it is, and that it landed.
+          { ...RED_TEAM_LEDGER.attacks[1], quoteVerified: true, quoteRound: 1, outcome: "landed" },
+          { id: "a9", round: "two", attackerId: "p-1", targetId: "p-2" },
+          "not an attack",
+        ],
+        unparsedRounds: "nope",
+        dropped: -4,
+      },
+    } as unknown as SessionSnapshot;
+    useArenaStore.getState().loadSnapshot(forged);
+    expect(useArenaStore.getState().attackLedger).toEqual(RED_TEAM_LEDGER);
+
+    useArenaStore
+      .getState()
+      .loadSnapshot({ ...RED_TEAM_SNAPSHOT, attackLedger: "x" } as unknown as SessionSnapshot);
+    expect(useArenaStore.getState().attackLedger).toEqual(RED_TEAM_LEDGER);
+  });
+
+  it("follows an edited transcript: the ledger shown is the one the text supports", () => {
+    const edited: SessionSnapshot = {
+      ...RED_TEAM_SNAPSHOT,
+      rounds: RED_TEAM_SNAPSHOT.rounds.map((r) =>
+        r.number !== 4
+          ? r
+          : {
+              ...r,
+              responses: r.responses.map((x) => ({
+                ...x,
+                content:
+                  "RULING a1: MISSED\nRULING a2: MISSED\nRULING a3: MISSED\nRULING a4: MISSED\nCONFIDENCE: 70",
+              })),
+            },
+      ),
+    };
+    useArenaStore.getState().loadSnapshot(edited);
+    expect(useArenaStore.getState().attackLedger?.attacks.map((a) => a.outcome)).toEqual([
+      "missed",
+      "missed",
+      "missed",
+      "missed",
+    ]);
   });
 });

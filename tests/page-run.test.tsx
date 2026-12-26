@@ -7,7 +7,9 @@ import HomePage from "@/app/page";
 import { useArenaStore, DEFAULT_OPTIONS } from "@/lib/store";
 import { clearHistory, listRuns } from "@/lib/history";
 import * as session from "@/lib/session";
+import { ledgerFromTranscript } from "@/lib/red-team";
 import { saveCompletedRun } from "@/components/history/useHistory";
+import type { Attack, ConsensusEvent } from "@/lib/types";
 import { FIXTURE_SNAPSHOT } from "./fixtures/snapshot";
 import {
   MODELS,
@@ -427,6 +429,139 @@ const upToJudgeToken = () => {
   const events = completeRun();
   return events.slice(0, events.findIndex((e) => e.type === "judge-token") + 1);
 };
+
+describe("HomePage — Red team run", () => {
+  const QUOTE = "Shipping this quarter is safe because the rollback is tested.";
+  const filed: Attack = {
+    id: "a1",
+    round: 2,
+    attackerId: "p-1",
+    targetId: "p-2",
+    quote: QUOTE,
+    quoteVerified: true,
+    quoteRound: 1,
+    severity: "major",
+    argument: "The rollback was tested on an empty database.",
+    defense: null,
+    rulings: [],
+    outcome: "open",
+  };
+  const end = (
+    participantId: string,
+    round: number,
+    fullContent: string,
+    confidence: number,
+    role?: "attacker" | "defender",
+  ): ConsensusEvent => ({
+    type: "participant-end",
+    participantId,
+    round,
+    confidence,
+    fullContent,
+    durationMs: 900,
+    ...(role ? { role } : {}),
+  });
+  const upToTheAttack: ConsensusEvent[] = [
+    { type: "round-start", round: 1, roundType: "initial-analysis", label: "Initial Positions" },
+    end("p-1", 1, "Wait a quarter.\nCONFIDENCE: 70", 70),
+    end("p-2", 1, `${QUOTE}\nCONFIDENCE: 85`, 85),
+    { type: "round-end", round: 1, consensusScore: 74 },
+    {
+      type: "round-start",
+      round: 2,
+      roundType: "counterarguments",
+      label: `Stress Test — Attacker: ${SEATS[0].persona.name}`,
+    },
+    end(
+      "p-1",
+      2,
+      `ATTACK 1\nTARGET: p-2\nQUOTE: "${QUOTE}"\nSEVERITY: MAJOR\nWHY: ${filed.argument}\nCONFIDENCE: 90`,
+      90,
+      "attacker",
+    ),
+    { type: "attack-ledger", ledger: { attacks: [filed], unparsedRounds: [], dropped: 0 } },
+    { type: "participant-start", participantId: "p-2", round: 2 },
+  ];
+  const theRest: ConsensusEvent[] = [
+    end("p-2", 2, "That is true.\nVERDICT: CONCEDE\nCONFIDENCE: 40", 40, "defender"),
+    {
+      type: "attack-ledger",
+      ledger: {
+        attacks: [{ ...filed, defense: "concede", outcome: "conceded" }],
+        unparsedRounds: [],
+        dropped: 0,
+      },
+    },
+    { type: "round-end", round: 2, consensusScore: 40 },
+    { type: "round-start", round: 3, roundType: "synthesis", label: "Post-Stress Final Synthesis" },
+    end("p-1", 3, "Still: wait.\nCONFIDENCE: 75", 75),
+    end("p-2", 3, "Now: wait for a real rollback test.\nCONFIDENCE: 60", 60),
+    { type: "round-end", round: 3, consensusScore: 64 },
+    { type: "consensus-complete", finalScore: 64, summary: "Done", roundsCompleted: 3 },
+  ];
+
+  beforeEach(() => {
+    useArenaStore.setState({
+      options: {
+        ...DEFAULT_OPTIONS,
+        engine: "adversarial",
+        rounds: 3,
+        extractClaimsEnabled: false,
+      },
+    });
+  });
+
+  it("fills the attack ledger while the run streams and keeps it with the saved run", async () => {
+    await renderPage();
+    const live = await startRun();
+    expect(server.requests[0].options).toMatchObject({ engine: "adversarial", rounds: 3 });
+
+    // The attack is on record before its target has answered.
+    live.push(upToTheAttack);
+    const stress = await screen.findByRole("region", { name: "Stress test" });
+    await waitFor(() => expect(stress).toHaveTextContent("Awaiting reply"));
+    expect(stress).toHaveTextContent(QUOTE);
+    expect(stress).toHaveTextContent("writing its reply…");
+
+    live.push(theRest);
+    live.close();
+    await waitFor(() => expect(useArenaStore.getState().finalScore).toBe(64));
+
+    // Two seats: nobody is uninvolved, so the target's own verdict is the outcome.
+    expect(stress).toHaveTextContent("Conceded");
+    expect(stress).toHaveTextContent("With two seats nobody is uninvolved");
+    expect(stress).not.toHaveTextContent("Awaiting reply");
+    const s = useArenaStore.getState();
+    expect(s.attackLedger?.attacks[0]).toMatchObject({ defense: "concede", outcome: "conceded" });
+    // Reopening the run computes the ledger from the transcript: it has to be this one.
+    expect(ledgerFromTranscript(s.participants, s.rounds)).toEqual(s.attackLedger);
+    expect(s.rounds[1].responses.map((r) => r.role)).toEqual(["attacker", "defender"]);
+
+    // The ledger leads the brief and jumps into the transcript.
+    const regions = screen.getAllByRole("region").map((r) => r.getAttribute("aria-labelledby"));
+    expect(regions[0]).toBe(stress.getAttribute("aria-labelledby"));
+    fireEvent.click(
+      within(stress).getByRole("button", {
+        name: `Found in ${SEATS[1].persona.name}'s round 1 statement`,
+      }),
+    );
+    await waitFor(() => expect(document.getElementById("r1-p-2")).toHaveTextContent(QUOTE));
+    fireEvent.click(
+      within(stress).getByRole("button", {
+        name: `${SEATS[0].persona.name}: show the attack in the transcript`,
+      }),
+    );
+    await waitFor(() => expect(document.getElementById("r2-p-1")).toHaveTextContent("Attacker"));
+    expect(document.getElementById("r2-p-2")).toHaveTextContent("Conceded");
+
+    // Saved with its ledger; the Markdown export carries it too.
+    const [saved] = listRuns();
+    expect(saved).toMatchObject({ engine: "adversarial", score: 64 });
+    expect(saved.snapshot.attackLedger?.attacks).toHaveLength(1);
+    expect(session.snapshotToMarkdown(saved.snapshot)).toContain("## Attack Ledger");
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+});
 
 describe("HomePage — a run that ends mid-judge", () => {
   it("Stop during the judge shows no phantom verdict", async () => {

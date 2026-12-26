@@ -1,6 +1,10 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
-import ProtocolPicker, { parseCostCap, suggestJudgeModel } from "@/components/setup/ProtocolPicker";
+import ProtocolPicker, {
+  parseCostCap,
+  redTeamCoverage,
+  suggestJudgeModel,
+} from "@/components/setup/ProtocolPicker";
 import { useArenaStore } from "@/lib/store";
 import { getPersona } from "@/lib/personas";
 import type { ModelInfo } from "@/lib/types";
@@ -162,6 +166,19 @@ describe("ProtocolPicker — advanced", () => {
     fireEvent.click(fewer);
     expect(options().rounds).toBe(3);
     expect(fewer).toBeDisabled();
+  });
+
+  it("says what a Red team round count covers", () => {
+    expect(redTeamCoverage(3)).toMatch(/first seat only attacks.*4 rounds test every position/);
+    expect(redTeamCoverage(1)).toBe(redTeamCoverage(3)); // fewer than 3 still runs 3
+    expect(redTeamCoverage(4)).toBe("2 attack rounds: every position is attacked at least once.");
+    expect(redTeamCoverage(10)).toMatch(/^8 attack rounds/);
+
+    useArenaStore.setState({ options: { ...options(), engine: "adversarial", rounds: 3 } });
+    renderOpen();
+    expect(screen.getByText(/its own position goes untested/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "More rounds" }));
+    expect(screen.getByText(/every position is attacked at least once/)).toBeInTheDocument();
   });
 
   it("warns when a loaded Red team run has fewer than 3 rounds", () => {

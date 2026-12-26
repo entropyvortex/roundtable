@@ -110,6 +110,12 @@ export interface RoundResponse {
   usage?: TokenUsage;
   /** If the provider call failed, a short human-readable error (e.g. `Not Found (HTTP 404)`). */
   error?: string;
+  /**
+   * Red team stress rounds only: whether this seat attacked or defended.
+   * An attacker's `confidence` is how sure it is that its attacks land, not
+   * belief in a position, so charts and "Who moved" leave those answers out.
+   */
+  role?: RedTeamRole;
 }
 
 /** Consensus round metadata */
@@ -152,7 +158,79 @@ export interface JudgeResult {
   majorityPosition: string;
   minorityPositions: string;
   unresolvedDisputes: string;
+  /** Red team runs only: the judge's "Stress Test Verdict" section ("" when absent). */
+  stressVerdict?: string;
   usage?: TokenUsage;
+}
+
+// ── Red team attack ledger ─────────────────────────────────
+
+/** What a seat did in a Red team stress round. */
+export type RedTeamRole = "attacker" | "defender";
+
+/** The attacker's own rating of an attack. */
+export type AttackSeverity = "fatal" | "major" | "minor";
+
+/** The target's own answer to an attack (its trailing `VERDICT:` line). */
+export type DefenseVerdict = "concede" | "partial" | "rebut";
+
+/** A ruling by a seat that was neither the attacker nor the target. */
+export type BenchRuling = "landed" | "partial" | "missed";
+
+/**
+ * How an attack ended, from the bench when it ruled, else from the target:
+ *   landed · partial · missed — the bench's plurality ruling
+ *   split                     — the bench tied
+ *   conceded · narrowed       — no bench ruling; the target conceded / conceded in part
+ *   disputed                  — no bench ruling; the target rebutted
+ *   open                      — nobody stated an outcome
+ */
+export type AttackOutcome =
+  | "landed"
+  | "partial"
+  | "missed"
+  | "split"
+  | "conceded"
+  | "narrowed"
+  | "disputed"
+  | "open";
+
+/** One attack filed in a Red team stress round. */
+export interface Attack {
+  /** `a1`, `a2`, … in the order the attacks were filed. */
+  id: string;
+  /** The stress round it was filed in. */
+  round: number;
+  attackerId: string;
+  targetId: string;
+  /** The claim the attacker quoted, as the attacker wrote it. */
+  quote: string;
+  /**
+   * True when the quote was found in the target's own earlier statements.
+   * False does not by itself mean a strawman: there may be no quote, or
+   * one too short to check. `quoteCheck` in lib/red-team.ts tells them apart.
+   */
+  quoteVerified: boolean;
+  /** The round of the target's statement the quote was found in. */
+  quoteRound?: number;
+  /** The attacker's rating; null when not stated. */
+  severity: AttackSeverity | null;
+  /** The attacker's reasoning. */
+  argument: string;
+  /** The target's own verdict; null when not stated (or the reply failed). */
+  defense: DefenseVerdict | null;
+  /** Rulings by uninvolved seats in the final round. */
+  rulings: Array<{ participantId: string; ruling: BenchRuling }>;
+  outcome: AttackOutcome;
+}
+
+/** Every attack of a Red team run, in order, and what could not be recorded. */
+export interface AttackLedger {
+  attacks: Attack[];
+  /** Stress rounds whose attacker did not file a single attack in the required format. */
+  unparsedRounds: Array<{ round: number; attackerId: string }>;
+  /** Attack blocks dropped: no resolvable target, or a second attack on the same target. */
+  dropped: number;
 }
 
 /**
@@ -227,8 +305,10 @@ export type ConsensusEvent =
       usage?: TokenUsage;
       durationMs: number;
       error?: string;
+      role?: RedTeamRole;
     }
   | { type: "round-end"; round: number; consensusScore: number }
+  | { type: "attack-ledger"; ledger: AttackLedger }
   | { type: "disagreements"; round: number; disagreements: Disagreement[] }
   | {
       type: "early-stop";
@@ -356,6 +436,13 @@ export interface SessionSnapshot {
   disagreements: Disagreement[];
   /** Optional — older permalinks predate the claim-extraction feature. */
   claims?: ClaimDigest | null;
+  /**
+   * Optional — Red team runs only: the engine's ledger as it stood when the
+   * run ended, kept for whoever reads the raw record. The app does not read
+   * it back: on screen, in both exports and in the comparison tables the
+   * ledger is computed again from `rounds` (`ledgerFromTranscript`).
+   */
+  attackLedger?: AttackLedger | null;
   tokenTotal: TokenUsage | null;
   createdAt: number;
 }
@@ -412,6 +499,9 @@ export interface ArenaState {
   // Claim-level disagreement extraction
   claims: ClaimDigest | null;
   claimsRunning: boolean;
+
+  /** Red team runs: every attack filed so far and how it ended; null otherwise. */
+  attackLedger: AttackLedger | null;
 
   // Engine Sweep Mode
   sweepActive: boolean;
@@ -472,6 +562,7 @@ export interface ArenaState {
     usage?: TokenUsage,
     durationMs?: number,
     error?: string,
+    role?: RedTeamRole,
   ) => void;
   startRound: (round: number, type: RoundType, label: string) => void;
   endRound: (round: number, consensusScore: number) => void;
@@ -482,6 +573,8 @@ export interface ArenaState {
   completeJudge: (result: JudgeResult) => void;
   startClaims: (modelId: string, providerName: string) => void;
   completeClaims: (digest: ClaimDigest) => void;
+  /** Replace the Red team attack ledger (the engine re-sends it as it fills in). */
+  setAttackLedger: (ledger: AttackLedger) => void;
   startSweep: (engines: readonly EngineType[]) => void;
   setSweepCurrentIndex: (i: number) => void;
   pushSweepResult: (snapshot: SessionSnapshot) => void;

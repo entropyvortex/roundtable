@@ -5,7 +5,19 @@
 // permalink. The permalink is reversible — loading a URL with
 // `#rt=<payload>` rehydrates the store in read-only view mode.
 
-import type { SessionSnapshot } from "./types";
+import {
+  DEFENSE_LABELS,
+  OUTCOME_LABELS,
+  RULING_LABELS,
+  formatLedgerTally,
+  keepLineBreaks,
+  ledgerFromTranscript,
+  parseDefenseVerdict,
+  quoteCheck,
+  stripRoundMarkers,
+  summarizeLedger,
+} from "./red-team";
+import type { AttackLedger, Participant, RoundResponse, SessionSnapshot } from "./types";
 
 const HASH_KEY = "rt";
 
@@ -42,6 +54,11 @@ export function snapshotToMarkdown(snapshot: SessionSnapshot): string {
   }
   lines.push("");
 
+  // A saved run is read back from storage anyone can edit, so the ledger is
+  // computed from the transcript being exported, not taken from the record.
+  const ledger = ledgerFromTranscript(snapshot.participants, snapshot.rounds);
+  if (ledger) lines.push(...ledgerToMarkdown(ledger, snapshot.participants));
+
   for (const round of snapshot.rounds) {
     lines.push(`## Round ${round.number} — ${round.label}`);
     lines.push(`_Consensus score: ${round.consensusScore}%_`);
@@ -51,8 +68,12 @@ export function snapshotToMarkdown(snapshot: SessionSnapshot): string {
       const heading = p
         ? `${p.persona.name} (${p.modelInfo.providerName}/${p.modelInfo.modelId})`
         : r.participantId;
-      lines.push(`### ${heading} — confidence ${r.confidence}%`);
-      lines.push(r.content.replace(/\nCONFIDENCE:\s*\d+\s*$/i, "").trim());
+      lines.push(`### ${heading} — ${responseStance(r)}`);
+      const body = r.role
+        ? stripRoundMarkers(r.content)
+        : r.content.replace(/\nCONFIDENCE:\s*\d+\s*$/i, "").trim();
+      // Attack blocks and rulings are one field per line; keep them that way in Markdown.
+      lines.push(snapshot.engine === "adversarial" ? keepLineBreaks(body, r.role) : body);
       lines.push("");
     }
   }
@@ -91,10 +112,90 @@ export function snapshotToMarkdown(snapshot: SessionSnapshot): string {
   return lines.join("\n");
 }
 
+/** What follows a response's heading: its confidence, and in a Red team stress round its role. */
+function responseStance(r: RoundResponse): string {
+  if (r.role === "attacker") return `attacker — attack confidence ${r.confidence}%`;
+  if (r.role === "defender") {
+    const verdict = r.error ? null : parseDefenseVerdict(r.content);
+    return `defender — ${verdict ? DEFENSE_LABELS[verdict].toLowerCase() : "no verdict stated"} — confidence ${r.confidence}%`;
+  }
+  return `confidence ${r.confidence}%`;
+}
+
+/** The Red team attack ledger as a Markdown section: the tally, then one entry per attack. */
+export function ledgerToMarkdown(
+  ledger: AttackLedger,
+  participants: readonly Participant[],
+): string[] {
+  const name = (id: string) => participants.find((p) => p.id === id)?.persona.name ?? id;
+  const lines: string[] = ["## Attack Ledger"];
+  lines.push(`_${formatLedgerTally(summarizeLedger(ledger, participants))}_`);
+  lines.push("");
+  for (const a of ledger.attacks) {
+    lines.push(
+      `### ${a.id} — Round ${a.round}: ${name(a.attackerId)} → ${name(a.targetId)}${
+        a.severity ? ` (rated ${a.severity})` : ""
+      }`,
+    );
+    const check = quoteCheck(a);
+    if (check === "none") {
+      lines.push("_The attacker quoted no claim._");
+    } else {
+      lines.push(`> ${a.quote}`);
+      lines.push("");
+      lines.push(
+        check === "found"
+          ? `_Quote found in ${name(a.targetId)}'s ${
+              a.quoteRound !== undefined ? `round ${a.quoteRound} statement` : "statements"
+            }._`
+          : check === "tooShort"
+            ? `_Quote too short to check against ${name(a.targetId)}'s statements._`
+            : `_Quote not found in ${name(a.targetId)}'s statements._`,
+      );
+    }
+    lines.push("");
+    if (a.argument) {
+      lines.push(`**Attack**: ${a.argument}`);
+      lines.push("");
+    }
+    lines.push(
+      `- **${name(a.targetId)} answered**: ${a.defense ? DEFENSE_LABELS[a.defense] : "no verdict stated"}`,
+    );
+    lines.push(
+      `- **Seats that took no part ruled**: ${
+        a.rulings.length > 0
+          ? a.rulings.map((r) => `${name(r.participantId)}: ${RULING_LABELS[r.ruling]}`).join("; ")
+          : "no ruling stated"
+      }`,
+    );
+    lines.push(`- **Outcome**: ${OUTCOME_LABELS[a.outcome].label}`);
+    lines.push("");
+  }
+  for (const { round, attackerId } of ledger.unparsedRounds) {
+    lines.push(`- Round ${round}: no attack by ${name(attackerId)} could be recorded.`);
+  }
+  if (ledger.dropped > 0) {
+    lines.push(
+      `- ${ledger.dropped} attack ${ledger.dropped === 1 ? "block was" : "blocks were"} left out (no identifiable target, or a second attack on the same seat in one round).`,
+    );
+  }
+  if (ledger.unparsedRounds.length > 0 || ledger.dropped > 0) lines.push("");
+  return lines;
+}
+
 // ── Snapshot → JSON ────────────────────────────────────────
 
+/**
+ * The snapshot as JSON. A Red team ledger is written as the transcript
+ * gives it, as everywhere else a saved run is shown: the copy a record
+ * carries is not read.
+ */
 export function snapshotToJSON(snapshot: SessionSnapshot): string {
-  return JSON.stringify(snapshot, null, 2);
+  const out: SessionSnapshot = { ...snapshot };
+  delete out.attackLedger;
+  const ledger = ledgerFromTranscript(snapshot.participants, snapshot.rounds);
+  if (ledger) out.attackLedger = ledger;
+  return JSON.stringify(out, null, 2);
 }
 
 // ── Snapshot ↔ URL hash ────────────────────────────────────
