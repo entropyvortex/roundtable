@@ -218,11 +218,37 @@ describe("session — Red team export", () => {
     expect(section).not.toContain("**Attack**:");
     expect(section).toContain("- **Seats that took no part ruled**: no ruling stated");
     expect(section).toContain("- **Outcome**: Disputed");
+    // Nobody ruled, so the tally reports the target's verdict and no attack as missed.
+    expect(section).toContain(
+      "## Attack Ledger\n_1 attack · none ruled on · targets' own verdicts: 1 rebutted_",
+    );
+    // An attack without a quote has nothing that could be "not found".
+    expect(section).not.toMatch(/not found/i);
     expect(section).toContain(`- Round 3: no attack by ${futurist} could be recorded.`);
     expect(section).toContain("- 2 attack blocks were left out");
     expect(
       ledgerToMarkdown({ attacks: [], unparsedRounds: [], dropped: 1 }, seats).join("\n"),
     ).toContain("- 1 attack block was left out");
+  });
+
+  it("says when a quote was too short to check, and not that it was missing", () => {
+    const section = ledgerToMarkdown(
+      {
+        attacks: [
+          { ...RED_TEAM_LEDGER.attacks[0], quote: "every pager", quoteVerified: false },
+          RED_TEAM_LEDGER.attacks[1],
+        ],
+        unparsedRounds: [],
+        dropped: 0,
+      },
+      RED_TEAM_SNAPSHOT.participants,
+    ).join("\n");
+    expect(section).toContain(
+      `> every pager\n\n_Quote too short to check against ${futurist}'s statements._`,
+    );
+    // The other attack quotes a full sentence its target never wrote: that one is missing.
+    expect(section.match(/_Quote not found in /g)).toHaveLength(1);
+    expect(section).toContain(`_Quote not found in ${engineer}'s statements._`);
   });
 
   it("gives a defender whose call failed no verdict, in its heading and in the ledger", () => {

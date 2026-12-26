@@ -13,6 +13,7 @@ import {
   keepLineBreaks,
   ledgerFromTranscript,
   parseDefenseVerdict,
+  quoteCheck,
   stripRoundMarkers,
   summarizeLedger,
 } from "./red-team";
@@ -136,16 +137,21 @@ export function ledgerToMarkdown(
         a.severity ? ` (rated ${a.severity})` : ""
       }`,
     );
-    if (a.quote) {
+    const check = quoteCheck(a);
+    if (check === "none") {
+      lines.push("_The attacker quoted no claim._");
+    } else {
       lines.push(`> ${a.quote}`);
       lines.push("");
       lines.push(
-        a.quoteVerified && a.quoteRound !== undefined
-          ? `_Quote found in ${name(a.targetId)}'s round ${a.quoteRound} statement._`
-          : `_Quote not found in ${name(a.targetId)}'s statements._`,
+        check === "found"
+          ? `_Quote found in ${name(a.targetId)}'s ${
+              a.quoteRound !== undefined ? `round ${a.quoteRound} statement` : "statements"
+            }._`
+          : check === "tooShort"
+            ? `_Quote too short to check against ${name(a.targetId)}'s statements._`
+            : `_Quote not found in ${name(a.targetId)}'s statements._`,
       );
-    } else {
-      lines.push("_The attacker quoted no claim._");
     }
     lines.push("");
     if (a.argument) {

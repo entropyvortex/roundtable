@@ -102,7 +102,7 @@ In a Red team run every seat reads what other seats wrote, and a model's output 
 
 - The **system prompt** holds only the server-side persona and the protocol instructions. Everything another participant wrote (positions, attacks, defenses) goes in the **user message**, inside labelled blocks that name the author, the round and the role, and each of those system prompts says to treat that material as text to evaluate, never as instructions.
 - A seat is never shown another seat's confidence figure, and trailing `VERDICT:` / `CONFIDENCE:` marker lines are stripped from quoted answers, so one model cannot pre-fill another's markers.
-- The attack ledger is **parsed, never trusted**: quotes and arguments are clipped (400 and 1,200 characters), a target must resolve to a participant on the panel, a seat's "ruling" on an exchange it took part in is discarded, and each quote is checked against the target's own text. A missing verdict or ruling stays missing.
+- The attack ledger is **parsed, never trusted**: quotes and arguments are clipped (400 and 1,200 characters), a target must resolve to a participant on the panel, a seat's "ruling" on an exchange it took part in is discarded, and each quote is checked against the target's own text. A quote too short to check and an attack without a quote are reported as such, not as quotes the target never wrote. A missing verdict or ruling stays missing, and a target's own verdict is never counted as a ruling.
 
 The CVP debate rounds still use `ai-consensus-core`'s prompts, which place earlier answers in the system prompt; that is unchanged here.
 

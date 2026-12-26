@@ -3,7 +3,7 @@ import { render, screen, within, fireEvent } from "@testing-library/react";
 import { useArenaStore } from "@/lib/store";
 import { summarizeLedger } from "@/lib/red-team";
 import type { Attack, AttackLedger as Ledger, SessionSnapshot } from "@/lib/types";
-import AttackLedger from "@/components/run/AttackLedger";
+import AttackLedger, { seatLine } from "@/components/run/AttackLedger";
 import Brief from "@/components/run/Brief";
 import ConfidenceTrajectory from "@/components/ConfidenceTrajectory";
 import { ResponseCard } from "@/components/run/ResponseCard";
@@ -29,6 +29,10 @@ const [P1, P2, P3] = RED_TEAM_SNAPSHOT.participants;
 const RISK = P1.persona.name; // p-1
 const FUTURIST = P2.persona.name; // p-2
 const ENGINEER = P3.persona.name; // p-3
+
+/** The headline tiles, as "label + number" strings. */
+const tiles = (within_: HTMLElement) =>
+  [...within_.querySelectorAll("dl[aria-hidden] > div")].map((d) => d.textContent);
 
 const attackCards = () =>
   within(screen.getByRole("list", { name: "Attacks" }))
@@ -114,8 +118,15 @@ describe("AttackLedger — a finished Red team run", () => {
     expect(
       within(stress).getByText("4 attacks · 2 landed · 1 partly landed · 1 missed"),
     ).toHaveClass("sr-only");
-    const stats = [...stress.querySelectorAll("dl[aria-hidden] > div")].map((d) => d.textContent);
-    expect(stats).toEqual(["Landed2", "Partly landed1", "Missed1", "Unsettled0"]);
+    expect(tiles(stress)).toEqual(["Landed2", "Partly landed1", "Missed1", "Bench split0"]);
+    // The counts say whose word they are.
+    expect(
+      within(stress).getByText(
+        "Counted from the rulings of seats that took no part in the exchange.",
+      ),
+    ).toBeInTheDocument();
+    // Every attack of this run was ruled on, so nothing is left out of them.
+    expect(within(stress).queryByText(/not ruled on/)).not.toBeInTheDocument();
   });
 
   it("shows how each position held up, in words", () => {
@@ -199,6 +210,8 @@ describe("AttackLedger — a finished Red team run", () => {
     ).toBeInTheDocument();
     // Every seat was attacked, so there is no coverage note.
     expect(within(stress).queryByText(/Not attacked:/)).not.toBeInTheDocument();
+    // Every attack has a quote long enough to check.
+    expect(within(stress).queryByText(/could not be checked/)).not.toBeInTheDocument();
   });
 
   it("jumps to the attack, the defense and the statement the quote comes from", () => {
@@ -303,6 +316,21 @@ describe("AttackLedger — other states", () => {
     const card = within(attackCards()[0]);
     expect(card.getAllByText("Conceded")).toHaveLength(2); // the verdict and the outcome
     expect(card.getByText("in the final round")).toBeInTheDocument();
+    // …and says that it is only that: the badge and the counts name whose word it is.
+    expect(card.getAllByText("Conceded")[0]).toHaveAttribute(
+      "title",
+      "The target's own verdict so far. The seats that took no part rule in the final round.",
+    );
+    const stress = region("Stress test");
+    expect(tiles(stress)).toEqual(["Conceded1", "Conceded in part0", "Rebutted0", "No verdict0"]);
+    expect(
+      within(stress).getByText(
+        "The targets' own verdicts so far. The seats that took no part rule in the final round.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(stress).getByText("1 attack · none ruled on · targets' own verdicts: 1 conceded"),
+    ).toHaveClass("sr-only");
   });
 
   it("explains a round whose attacker failed and one whose attacker ignored the format", () => {
@@ -350,6 +378,9 @@ describe("AttackLedger — other states", () => {
     expect(
       screen.queryByRole("list", { name: "How each position held up" }),
     ).not.toBeInTheDocument();
+    // Nothing to count, so no row of zeros.
+    expect(tiles(stress)).toEqual([]);
+    expect(within(stress).getByText("No attacks recorded")).toHaveClass("sr-only");
   });
 
   it("names the seats nobody attacked and words single counts correctly", () => {
@@ -368,7 +399,7 @@ describe("AttackLedger — other states", () => {
     expect(within(stress).getByText(/1 attack block was left out/)).toBeInTheDocument();
     const seats = screen.getByRole("list", { name: "How each position held up" });
     expect(within(seats).getAllByText("not attacked")).toHaveLength(2);
-    expect(within(seats).getByText("1 attack: 1 unsettled")).toBeInTheDocument();
+    expect(within(seats).getByText("1 attack, none ruled on: 1 not stated")).toBeInTheDocument();
 
     const card = within(attackCards()[0]);
     expect(card.getByText("The attacker quoted no claim")).toBeInTheDocument();
@@ -377,19 +408,181 @@ describe("AttackLedger — other states", () => {
     expect(card.getByText("no ruling stated")).toBeInTheDocument();
   });
 
-  it("explains that a two-seat panel has nobody to rule", () => {
+  it("does not call an attack without a quote, or with one too short to check, a strawman", () => {
     openWithLedger(
-      { ...RED_TEAM_SNAPSHOT, participants: [P1, P2] },
-      ledgerOf([attack({ defense: "rebut", outcome: "disputed" })]),
+      RED_TEAM_SNAPSHOT,
+      ledgerOf([
+        attack({ id: "a1", quote: "", quoteVerified: false }),
+        // The target's own words, but two of them: found or not, it would prove nothing.
+        attack({ id: "a2", targetId: "p-3", quote: "every pager", quoteVerified: false }),
+        attack({ id: "a3", attackerId: "p-2", targetId: "p-1" }),
+      ]),
     );
     render(<AttackLedger onJump={noop} />);
-    expect(screen.getByText(/With two seats nobody is uninvolved/)).toBeInTheDocument();
-    const card = within(attackCards()[0]);
+    const stress = region("Stress test");
+    const [a1, a2, a3] = attackCards();
+
+    expect(within(a1).getByText("The attacker quoted no claim")).toBeInTheDocument();
+    expect(a1.querySelector("blockquote")).toBeNull();
+
+    expect(a2.querySelector("blockquote")).toHaveTextContent("every pager");
+    expect(
+      within(a2).getByText(`Quote too short to check against ${ENGINEER}'s statements`),
+    ).toHaveAttribute(
+      "title",
+      "Under 12 characters once reduced to its words. A quote that short is in almost any text, so it is not checked.",
+    );
+
+    expect(
+      within(a3).getByRole("button", { name: `Found in ${RISK}'s round 1 statement` }),
+    ).toBeInTheDocument();
+
+    // Neither card says "not found", and nothing is flagged as a strawman.
+    expect(within(stress).queryByText(/not found/i)).not.toBeInTheDocument();
+    expect(within(stress).queryByText(/strawman/)).not.toBeInTheDocument();
+    expect(
+      within(stress).getByText(
+        "2 attacks (a1, a2) could not be checked against the target's own statements: no quote, or one too short to check.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps the strawman flag for a quote that is long enough and not in the target's text", () => {
+    openWithLedger(
+      RED_TEAM_SNAPSHOT,
+      ledgerOf([
+        attack({ id: "a1", quote: "", quoteVerified: false }),
+        attack({ id: "a2", quote: "We should fire the whole team.", quoteVerified: false }),
+      ]),
+    );
+    render(<AttackLedger onJump={noop} />);
+    const stress = region("Stress test");
+    expect(
+      within(attackCards()[1]).getByText(`Quote not found in ${FUTURIST}'s statements`),
+    ).toBeInTheDocument();
+    // One of the two, not both.
+    expect(
+      within(stress).getByText(
+        "1 attack quotes text that is not in the target's own statements. Read it as a possible strawman.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(stress).getByText(
+        "1 attack (a1) could not be checked against the target's own statements: no quote, or one too short to check.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("explains that a two-seat panel has nobody to rule, and counts no attack as landed", () => {
+    openWithLedger(
+      { ...RED_TEAM_SNAPSHOT, participants: [P1, P2] },
+      ledgerOf([
+        attack({ id: "a1", defense: "concede", outcome: "conceded" }),
+        attack({
+          id: "a2",
+          attackerId: "p-2",
+          targetId: "p-1",
+          defense: "rebut",
+          outcome: "disputed",
+        }),
+      ]),
+    );
+    render(<AttackLedger onJump={noop} />);
+    const stress = region("Stress test");
+    expect(
+      within(stress).getByText(
+        "The targets' own verdicts. With two seats nobody is uninvolved, so no attack is ruled on.",
+      ),
+    ).toBeInTheDocument();
+    // The headline counts are the targets' verdicts under their own names. Nothing "landed".
+    expect(tiles(stress)).toEqual(["Conceded1", "Conceded in part0", "Rebutted1", "No verdict0"]);
+    expect(
+      within(stress).getByText(
+        "2 attacks · none ruled on · targets' own verdicts: 1 conceded, 1 rebutted",
+      ),
+    ).toHaveClass("sr-only");
+    const seats = screen.getByRole("list", { name: "How each position held up" });
+    expect(
+      within(seats)
+        .getAllByRole("listitem")
+        .map((li) => li.textContent),
+    ).toEqual([
+      `${RISK}1 attack, none ruled on: 1 rebutted`,
+      `${FUTURIST}1 attack, none ruled on: 1 conceded`,
+    ]);
+    expect(stress).not.toHaveTextContent(/\d+ (landed|partly landed|missed)/i);
+    expect(stress).not.toHaveTextContent(/Landed|Missed/);
+
+    const card = within(attackCards()[1]);
     expect(card.getByText("nobody (two-seat panel)")).toBeInTheDocument();
     expect(card.getByText("Disputed")).toHaveAttribute(
       "title",
       "Nobody else ruled; the target rebutted the attack, so it is one word against another.",
     );
+  });
+
+  it("leaves an attack nobody ruled on out of the counts and names it", () => {
+    openWithLedger(
+      RED_TEAM_SNAPSHOT,
+      ledgerOf([
+        attack({
+          id: "a1",
+          defense: "rebut",
+          rulings: [{ participantId: "p-3", ruling: "landed" }],
+          outcome: "landed",
+        }),
+        // p-3's final answer carried no ruling for these two.
+        attack({ id: "a2", defense: "concede", outcome: "conceded" }),
+        attack({ id: "a3", targetId: "p-3", defense: "rebut", outcome: "disputed" }),
+      ]),
+    );
+    render(<AttackLedger onJump={noop} />);
+    const stress = region("Stress test");
+    // One landed by ruling. The concession is not a second one.
+    expect(tiles(stress)).toEqual(["Landed1", "Partly landed0", "Missed0", "Bench split0"]);
+    expect(
+      within(stress).getByText(
+        "3 attacks · 1 landed · 0 partly landed · 0 missed · 2 not ruled on (targets' own verdicts: 1 conceded, 1 rebutted)",
+      ),
+    ).toHaveClass("sr-only");
+    expect(
+      within(stress).getByText(
+        "2 attacks were not ruled on by a seat that took no part, so they are not counted above: a2 (the target conceded), a3 (the target rebutted).",
+      ),
+    ).toBeInTheDocument();
+    const seats = screen.getByRole("list", { name: "How each position held up" });
+    expect(
+      within(seats)
+        .getAllByRole("listitem")
+        .map((li) => li.textContent),
+    ).toEqual([
+      `${RISK}not attacked`,
+      `${FUTURIST}2 attacks: 1 landed; not ruled on: 1 conceded`,
+      `${ENGINEER}1 attack, none ruled on: 1 rebutted`,
+    ]);
+  });
+
+  it("words a seat's line from rulings first, then from its own verdicts", () => {
+    const none = {
+      landed: 0,
+      partial: 0,
+      missed: 0,
+      split: 0,
+      conceded: 0,
+      narrowed: 0,
+      disputed: 0,
+      open: 0,
+    };
+    const line = (attacked: number, outcomes: Partial<typeof none>) =>
+      seatLine({ participantId: "p-1", attacked, outcomes: { ...none, ...outcomes } });
+    expect(line(0, {})).toBe("not attacked");
+    expect(line(4, { landed: 1, partial: 1, missed: 1, split: 1 })).toBe(
+      "4 attacks: 1 landed, 1 partly landed, 1 missed, 1 bench split",
+    );
+    expect(line(3, { missed: 1, narrowed: 1, open: 1 })).toBe(
+      "3 attacks: 1 missed; not ruled on: 1 conceded in part, 1 not stated",
+    );
+    expect(line(1, { disputed: 1 })).toBe("1 attack, none ruled on: 1 rebutted");
   });
 
   it("falls back to ids for seats that are no longer on the panel", () => {

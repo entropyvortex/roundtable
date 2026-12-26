@@ -506,6 +506,13 @@ describe("Red team engine", () => {
       rulings: [],
       outcome: "conceded",
     });
+    // The target conceded and nobody ruled: the summary says that, and not "1 landed".
+    const done = events.at(-1);
+    const summary = done?.type === "consensus-complete" ? done.summary : "";
+    expect(summary).toContain(
+      "with 2 participants. 1 attack · none ruled on · targets' own verdicts: 1 conceded. Final",
+    );
+    expect(summary).not.toMatch(/\d+ (landed|partly landed|missed)/);
     expectSameLedgerFromTranscript(two, events);
   });
 
@@ -528,6 +535,63 @@ describe("Red team engine", () => {
     // The failed reply is shown to the final round as a failed call, not as an argument.
     const finalCall = calls.find(isFinal) as ModelCall;
     expect(finalCall.prompt).toContain("Defense by p-2: (no reply: the call failed)");
+    // Three seats, but no final answer carried a ruling: nothing is counted as landed or missed.
+    const done = events.at(-1);
+    expect(done?.type === "consensus-complete" && done.summary).toContain(
+      "2 attacks · none ruled on · targets' own verdicts: 1 conceded, 1 not stated. Final",
+    );
+    expectSameLedgerFromTranscript(PANEL, events);
+  });
+
+  it("tells the defender, the bench and the judge what was checked about each quote", async () => {
+    script = (call) => {
+      if (isJudge(call)) return JUDGE;
+      if (isAttacker(call))
+        return [
+          // Word for word from p-2's opening, and too short to prove anything.
+          'ATTACK 1\nTARGET: p-2\nQUOTE: "for a year"\nSEVERITY: MINOR\nWHY: A year of what?',
+          // No QUOTE line at all.
+          "ATTACK 2\nTARGET: p-3\nSEVERITY: MAJOR\nWHY: Nobody is named to reconcile the two ledgers.",
+          "CONFIDENCE: 70",
+        ].join("\n\n");
+      if (isDefender(call)) return "It stands.\nVERDICT: REBUT\nCONFIDENCE: 70";
+      if (isFinal(call)) return "Final.\nCONFIDENCE: 60";
+      return `${OPENING[seatOf(call) as string]}\nCONFIDENCE: 80`;
+    };
+    const events = await run(PANEL, {
+      rounds: 3,
+      judgeEnabled: true,
+      judgeModelId: "test:test-model",
+    });
+
+    const ledger = ledgers(events).at(-1) as AttackLedger;
+    expect(ledger.attacks.map((a) => [a.targetId, a.quote, a.quoteVerified])).toEqual([
+      ["p-2", "for a year", false],
+      ["p-3", "", false],
+    ]);
+
+    const defenders = calls.filter(isDefender);
+    const p2 = defenders.find((c) => seatOf(c) === "p-2") as ModelCall;
+    expect(p2.prompt).toContain(
+      'Quoted claim: "for a year"\n(This quote is too short to check against your statements.',
+    );
+    const p3 = defenders.find((c) => seatOf(c) === "p-3") as ModelCall;
+    expect(p3.prompt).toContain("(The attacker quoted no claim.)");
+
+    const final = calls.find(isFinal) as ModelCall;
+    expect(final.prompt).toContain(
+      'Quoted claim: "for a year" (too short to check against the target\'s text)',
+    );
+    expect(final.prompt).toContain("Quoted claim: (none)\nAttack: Nobody is named");
+
+    const judge = calls.find(isJudge) as ModelCall;
+    expect(judge.prompt).toContain(
+      '  quoted claim: "for a year" (too short to check against the target\'s text)',
+    );
+    expect(judge.prompt).toContain("  quoted claim: (none)\n  attack: Nobody is named");
+
+    // Nobody is told that a quote was "not found": none was looked for and missed.
+    for (const call of calls) expect(call.prompt).not.toMatch(/not found/i);
     expectSameLedgerFromTranscript(PANEL, events);
   });
 

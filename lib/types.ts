@@ -205,7 +205,11 @@ export interface Attack {
   targetId: string;
   /** The claim the attacker quoted, as the attacker wrote it. */
   quote: string;
-  /** True when the quote was found in the target's own earlier statements. */
+  /**
+   * True when the quote was found in the target's own earlier statements.
+   * False does not by itself mean a strawman: there may be no quote, or
+   * one too short to check. `quoteCheck` in lib/red-team.ts tells them apart.
+   */
   quoteVerified: boolean;
   /** The round of the target's statement the quote was found in. */
   quoteRound?: number;

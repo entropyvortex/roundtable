@@ -91,16 +91,29 @@ function quoteParts(quote: string): string[] {
     .filter((part) => part.length > 0);
 }
 
+const tooShortToCheck = (parts: readonly string[]) =>
+  parts.reduce((n, part) => n + part.length, 0) < MIN_QUOTE_MATCH_CHARS;
+
+/**
+ * True when a quote, reduced to its words, has fewer than
+ * `MIN_QUOTE_MATCH_CHARS` characters. A quote that short ("it", "always")
+ * is in almost any text, so it is not checked: finding it would prove
+ * nothing, and not finding it is no sign of a strawman.
+ */
+export function quoteTooShort(quote: string): boolean {
+  return tooShortToCheck(quoteParts(quote));
+}
+
 /**
  * True when `text` contains the words of `quote`, all of them, whole and
  * in order. An elided quote ("first part ... second part") matches when
  * its parts appear in that order. Only a quote this module cut to
- * `MAX_ATTACK_QUOTE_CHARS` may stop inside a word. Quotes shorter than
- * `MIN_QUOTE_MATCH_CHARS` never match: "it" is in every text.
+ * `MAX_ATTACK_QUOTE_CHARS` may stop inside a word. A quote that is too
+ * short to check (`quoteTooShort`) never matches.
  */
 export function quoteAppearsIn(quote: string, text: string): boolean {
   const parts = quoteParts(quote);
-  if (parts.reduce((n, part) => n + part.length, 0) < MIN_QUOTE_MATCH_CHARS) return false;
+  if (tooShortToCheck(parts)) return false;
   const cutOff = quote.length >= MAX_ATTACK_QUOTE_CHARS && quote.endsWith("…");
   const haystack = ` ${normalizeForQuote(text)} `;
   let from = 0;
@@ -112,6 +125,26 @@ export function quoteAppearsIn(quote: string, text: string): boolean {
     from = at + part.length + 1;
   }
   return true;
+}
+
+/**
+ * What the engine could establish about the claim an attack quotes:
+ *   found    — the words are in the target's own earlier statements
+ *   notFound — they are not: a possible strawman
+ *   tooShort — too few words to check either way
+ *   none     — the attacker quoted nothing
+ */
+export type QuoteCheck = "found" | "notFound" | "tooShort" | "none";
+
+/**
+ * The state of an attack's quote. `quoteVerified` alone cannot tell a
+ * quote that is missing from the target's text from one that was never
+ * checked, so every label and count goes through here.
+ */
+export function quoteCheck(attack: Pick<Attack, "quote" | "quoteVerified">): QuoteCheck {
+  if (!attack.quote) return "none";
+  if (attack.quoteVerified) return "found";
+  return quoteTooShort(attack.quote) ? "tooShort" : "notFound";
 }
 
 const TRAILING_MARKER = /^[\s>*_`#-]*(confidence|verdict)\b[\s*_`]*[:：]/i;
@@ -585,15 +618,29 @@ export function rulingIdsFor(participantId: string, ledger: AttackLedger): strin
 
 // ── Summary and labels ─────────────────────────────────────
 
-/** What an outcome means for the claim that was attacked. */
-export type ClaimFate = "broke" | "narrowed" | "held" | "unsettled";
-
-export function claimFate(outcome: AttackOutcome): ClaimFate {
-  if (outcome === "landed" || outcome === "conceded") return "broke";
-  if (outcome === "partial" || outcome === "narrowed") return "narrowed";
-  if (outcome === "missed") return "held";
-  return "unsettled";
+/**
+ * True when an outcome is a ruling by the seats that took no part in the
+ * exchange: landed, partly landed, missed, or a tie between them. The
+ * other outcomes are not findings. They are the target's own verdict on
+ * an attack nobody ruled on (conceded, narrowed, disputed) or nothing at
+ * all (open), and no count of what "landed" or "missed" includes them.
+ */
+export function isBenchOutcome(outcome: AttackOutcome): boolean {
+  return (
+    outcome === "landed" || outcome === "partial" || outcome === "missed" || outcome === "split"
+  );
 }
+
+const noOutcomes = (): Record<AttackOutcome, number> => ({
+  landed: 0,
+  partial: 0,
+  missed: 0,
+  split: 0,
+  conceded: 0,
+  narrowed: 0,
+  disputed: 0,
+  open: 0,
+});
 
 export const OUTCOME_LABELS: Record<AttackOutcome, { label: string; description: string }> = {
   landed: {
@@ -647,18 +694,18 @@ export interface SeatStress {
   participantId: string;
   /** Attacks on this seat's position. */
   attacked: number;
-  broke: number;
-  narrowed: number;
-  held: number;
-  unsettled: number;
+  /** Those attacks by outcome. */
+  outcomes: Record<AttackOutcome, number>;
 }
 
 export interface LedgerSummary {
   total: number;
-  /** Attacks by what became of the claim. */
-  fates: Record<ClaimFate, number>;
-  /** Attacks whose quote is not in the target's own text. */
-  unverified: number;
+  /** Attacks by outcome. Only the bench outcomes (`isBenchOutcome`) are rulings. */
+  outcomes: Record<AttackOutcome, number>;
+  /** Attacks at least one seat with no part in the exchange ruled on. */
+  ruled: number;
+  /** Attacks by what could be checked about their quote. */
+  quotes: Record<QuoteCheck, number>;
   /** One entry per seat, in panel order. */
   seats: SeatStress[];
   /** Seats whose position nobody attacked, in panel order. */
@@ -673,28 +720,27 @@ export function summarizeLedger(
   ledger: AttackLedger,
   participants: readonly Pick<Participant, "id">[],
 ): LedgerSummary {
-  const fates: Record<ClaimFate, number> = { broke: 0, narrowed: 0, held: 0, unsettled: 0 };
+  const outcomes = noOutcomes();
+  const quotes: Record<QuoteCheck, number> = { found: 0, notFound: 0, tooShort: 0, none: 0 };
   const seats: SeatStress[] = participants.map((p) => ({
     participantId: p.id,
     attacked: 0,
-    broke: 0,
-    narrowed: 0,
-    held: 0,
-    unsettled: 0,
+    outcomes: noOutcomes(),
   }));
   for (const attack of ledger.attacks) {
-    const fate = claimFate(attack.outcome);
-    fates[fate] += 1;
+    outcomes[attack.outcome] += 1;
+    quotes[quoteCheck(attack)] += 1;
     const seat = seats.find((s) => s.participantId === attack.targetId);
     if (seat) {
       seat.attacked += 1;
-      seat[fate] += 1;
+      seat.outcomes[attack.outcome] += 1;
     }
   }
   return {
     total: ledger.attacks.length,
-    fates,
-    unverified: ledger.attacks.filter((a) => !a.quoteVerified).length,
+    outcomes,
+    ruled: outcomes.landed + outcomes.partial + outcomes.missed + outcomes.split,
+    quotes,
     seats,
     untested: seats.filter((s) => s.attacked === 0).map((s) => s.participantId),
     capitulations: ledger.attacks
@@ -708,16 +754,46 @@ export function summarizeLedger(
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
-/** "5 attacks · 1 landed · 2 partly landed · 1 missed · 1 unsettled". */
+/**
+ * "1 conceded, 2 rebutted": how the targets themselves answered the
+ * attacks no uninvolved seat ruled on. Empty when every attack was ruled on.
+ */
+export function formatOwnVerdicts(outcomes: Record<AttackOutcome, number>): string {
+  return (
+    [
+      [outcomes.conceded, "conceded"],
+      [outcomes.narrowed, "conceded in part"],
+      [outcomes.disputed, "rebutted"],
+      [outcomes.open, "not stated"],
+    ] as const
+  )
+    .filter(([n]) => n > 0)
+    .map(([n, label]) => `${n} ${label}`)
+    .join(", ");
+}
+
+/**
+ * The run in one line. "Landed", "partly landed" and "missed" count only
+ * attacks that a seat with no part in the exchange ruled on. What a
+ * target said about an attack on itself is listed apart, as its own
+ * verdict, and never added to those counts:
+ *   "4 attacks · 2 landed · 1 partly landed · 1 missed"
+ *   "5 attacks · 2 landed · 1 partly landed · 0 missed · 1 bench split · 1 not ruled on (targets' own verdicts: 1 conceded)"
+ *   "3 attacks · none ruled on · targets' own verdicts: 1 conceded, 2 rebutted"
+ */
 export function formatLedgerTally(summary: LedgerSummary): string {
   if (summary.total === 0) return "No attacks recorded";
-  const { broke, narrowed, held, unsettled } = summary.fates;
+  const o = summary.outcomes;
+  const own = `targets' own verdicts: ${formatOwnVerdicts(o)}`;
+  if (summary.ruled === 0) return `${plural(summary.total, "attack")} · none ruled on · ${own}`;
+  const unruled = summary.total - summary.ruled;
   return [
     plural(summary.total, "attack"),
-    `${broke} landed`,
-    `${narrowed} partly landed`,
-    `${held} missed`,
-    ...(unsettled > 0 ? [`${unsettled} unsettled`] : []),
+    `${o.landed} landed`,
+    `${o.partial} partly landed`,
+    `${o.missed} missed`,
+    ...(o.split > 0 ? [`${o.split} bench split`] : []),
+    ...(unruled > 0 ? [`${unruled} not ruled on (${own})`] : []),
   ].join(" · ");
 }
 
@@ -821,7 +897,7 @@ export function buildAttackerUserPrompt(input: AttackerUserInput): string {
   });
   const already = input.ledger.attacks.map(
     (a) =>
-      `- ${a.id} (round ${a.round}) on ${a.targetId}: "${a.quote || "no quote"}" — the target's verdict: ${
+      `- ${a.id} (round ${a.round}) on ${a.targetId}: ${a.quote ? `"${a.quote}"` : "(no quote)"} — the target's verdict: ${
         a.defense ? a.defense.toUpperCase() : "none stated"
       }`,
   );
@@ -872,6 +948,15 @@ export interface DefenderUserInput {
   round: number;
 }
 
+/** What a defender is told about the quote it is charged with, after the quote. */
+const DEFENDER_QUOTE_NOTE: Record<QuoteCheck, string> = {
+  found: "",
+  notFound: "\n(This quote was not found in your statements. If it misrepresents you, say so.)",
+  tooShort:
+    "\n(This quote is too short to check against your statements. If it misrepresents you, say so.)",
+  none: "",
+};
+
 export function buildDefenderUserPrompt(input: DefenderUserInput): string {
   const own = positionBlocks(statementsOf(input.defender.id, input.priorResponses, input.round));
   const position =
@@ -885,11 +970,7 @@ export function buildDefenderUserPrompt(input: DefenderUserInput): string {
           a.severity ? `, rated ${a.severity.toUpperCase()}` : ""
         }) ---`,
         a.quote
-          ? `Quoted claim: "${a.quote}"${
-              a.quoteVerified
-                ? ""
-                : "\n(This quote was not found in your statements. If it misrepresents you, say so.)"
-            }`
+          ? `Quoted claim: "${a.quote}"${DEFENDER_QUOTE_NOTE[quoteCheck(a)]}`
           : "(The attacker quoted no claim.)",
         `Why it fails, according to the attacker:\n${a.argument || "(no reason given)"}`,
         "--- END ATTACK ---",
@@ -947,6 +1028,14 @@ export interface FinalUserInput {
   ledger: AttackLedger;
 }
 
+/** What the final round is told about a quote, after the quote. */
+const BENCH_QUOTE_NOTE: Record<QuoteCheck, string> = {
+  found: "",
+  notFound: " (not found in the target's text)",
+  tooShort: " (too short to check against the target's text)",
+  none: "",
+};
+
 /**
  * One exchange as text: the attack, then the target's reply in full.
  * Nobody's confidence number is shown: the final round's own confidence
@@ -974,7 +1063,7 @@ function exchangeBlock(
       attack.severity ? ` · rated ${attack.severity.toUpperCase()}` : ""
     }]`,
     attack.quote
-      ? `Quoted claim: "${attack.quote}"${attack.quoteVerified ? "" : " (not found in the target's text)"}`
+      ? `Quoted claim: "${attack.quote}"${BENCH_QUOTE_NOTE[quoteCheck(attack)]}`
       : "Quoted claim: (none)",
     `Attack: ${attack.argument || "(no reason given)"}`,
     defense,
@@ -1076,6 +1165,14 @@ const VERDICT_AS_RULING: Record<DefenseVerdict, BenchRuling> = {
   rebut: "missed",
 };
 
+/** What the judge is told about a quote, after the quote. */
+const JUDGE_QUOTE_NOTE: Record<QuoteCheck, string> = {
+  found: "found in the target's text",
+  notFound: "NOT found in the target's text",
+  tooShort: "too short to check against the target's text",
+  none: "",
+};
+
 /**
  * The ledger as plain text for the judge, one attack per paragraph. Each
  * entry leads with its outcome and says whether the target's own verdict
@@ -1117,9 +1214,7 @@ export function formatLedgerForPrompt(
         `${a.id} · OUTCOME: ${OUTCOME_LABELS[a.outcome].label.toUpperCase()} · round ${a.round} · attacker ${name(a.attackerId)} → target ${name(a.targetId)}${
           a.severity ? ` · rated ${a.severity.toUpperCase()}` : ""
         }`,
-        `  quoted claim: ${a.quote ? `"${a.quote}"` : "(none)"} (${
-          a.quoteVerified ? "found in the target's text" : "NOT found in the target's text"
-        })`,
+        `  quoted claim: ${a.quote ? `"${a.quote}" (${JUDGE_QUOTE_NOTE[quoteCheck(a)]})` : "(none)"}`,
         `  attack: ${a.argument || "(no reason given)"}`,
         `  decided by: ${decidedBy}`,
         `  the target's own verdict: ${a.defense ? a.defense.toUpperCase() : "none stated"}${versus}`,

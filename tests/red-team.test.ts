@@ -17,12 +17,13 @@ import {
   buildFinalUserPrompt,
   buildOpeningSystemPrompt,
   buildRedTeamJudgeUserPrompt,
-  claimFate,
   emptyLedger,
   fileAttacks,
   finalRoundBudget,
   formatLedgerForPrompt,
   formatLedgerTally,
+  formatOwnVerdicts,
+  isBenchOutcome,
   keepLineBreaks,
   ledgerFromTranscript,
   markRoundUnparsed,
@@ -32,6 +33,8 @@ import {
   parseRulings,
   pickAttackerIndex,
   quoteAppearsIn,
+  quoteCheck,
+  quoteTooShort,
   recordDefenses,
   recordRulings,
   resolveTargetId,
@@ -46,6 +49,7 @@ import type {
   AttackLedger,
   AttackOutcome,
   BenchRuling,
+  DefenseVerdict,
   Participant,
   RedTeamRole,
   RoundResponse,
@@ -277,6 +281,35 @@ describe("quoteAppearsIn", () => {
         linked,
       ),
     ).toBe(true);
+  });
+});
+
+describe("quoteTooShort and quoteCheck", () => {
+  it("draws the line where the matcher does", () => {
+    // 11 characters once reduced to its words, then 12.
+    expect(quoteTooShort("rewrite now")).toBe(true);
+    expect(quoteTooShort("Rust is slow")).toBe(false);
+    expect(quoteAppearsIn("Rust is slow", "They say that Rust is slow.")).toBe(true);
+    // Punctuation, markup and omissions add nothing to the length.
+    expect(quoteTooShort("**Rewrite**, now!")).toBe(true);
+    expect(quoteTooShort("it [...] is … so")).toBe(true);
+    expect(quoteTooShort("...")).toBe(true);
+    expect(quoteTooShort("")).toBe(true);
+  });
+
+  it("tells no quote, a quote too short to check, a missing quote and a found one apart", () => {
+    expect(quoteCheck(attack())).toBe("found");
+    expect(
+      quoteCheck(attack({ quote: "We should fire the whole team.", quoteVerified: false })),
+    ).toBe("notFound");
+    expect(quoteCheck(attack({ quote: "for a year", quoteVerified: false }))).toBe("tooShort");
+    expect(quoteCheck(attack({ quote: "", quoteVerified: false }))).toBe("none");
+  });
+
+  it("does not read a placeholder in the QUOTE field as a strawman", () => {
+    for (const placeholder of ["N/A", "none", "(none)", "n/a.", "-", "…"]) {
+      expect(quoteCheck(attack({ quote: placeholder, quoteVerified: false }))).toBe("tooShort");
+    }
   });
 });
 
@@ -698,6 +731,34 @@ describe("fileAttacks", () => {
     expect(ledger.attacks[0]).not.toHaveProperty("quoteRound");
   });
 
+  it("leaves a quote too short to check, and a missing quote, unverified without calling either a strawman", () => {
+    const ledger = fileAttacks(emptyLedger(), {
+      round: 2,
+      attacker: P1,
+      defenders: [P2, P3],
+      // "for a year" is p-2's own wording, word for word, and too short to prove anything.
+      content: [
+        'ATTACK 1\nTARGET: p-2\nQUOTE: "for a year"\nWHY: a year of what, exactly?',
+        "ATTACK 2\nTARGET: p-3\nWHY: the whole plan assumes the close can wait.",
+      ].join("\n\n"),
+      priorResponses: R1,
+    });
+    expect(OPENING_2).toContain("for a year");
+    expect(ledger.attacks.map((a) => [a.quote, a.quoteVerified])).toEqual([
+      ["for a year", false],
+      ["", false],
+    ]);
+    expect(ledger.attacks.map(quoteCheck)).toEqual(["tooShort", "none"]);
+    expect(ledger.attacks[0]).not.toHaveProperty("quoteRound");
+    // Neither is counted among the quotes that are missing from the target's text.
+    expect(summarizeLedger(ledger, PANEL).quotes).toEqual({
+      found: 0,
+      notFound: 0,
+      tooShort: 1,
+      none: 1,
+    });
+  });
+
   it("does not verify a quote against the target's turn as attacker", () => {
     const prior = [
       ...R1,
@@ -884,15 +945,40 @@ describe("summarizeLedger and formatLedgerTally", () => {
     dropped: 0,
   };
 
-  it("counts what became of the attacked claims, per run and per seat", () => {
+  const none = {
+    landed: 0,
+    partial: 0,
+    missed: 0,
+    split: 0,
+    conceded: 0,
+    narrowed: 0,
+    disputed: 0,
+    open: 0,
+  };
+
+  it("counts the attacks by outcome, per run and per seat", () => {
     const s = summarizeLedger(ledger, PANEL);
     expect(s.total).toBe(6);
-    expect(s.fates).toEqual({ broke: 2, narrowed: 1, held: 1, unsettled: 2 });
-    expect(s.unverified).toBe(2);
+    // a6 was conceded by its target and ruled on by nobody: it is not a landed attack.
+    expect(s.outcomes).toEqual({
+      ...none,
+      landed: 1,
+      partial: 1,
+      missed: 1,
+      split: 1,
+      conceded: 1,
+      open: 1,
+    });
+    expect(s.ruled).toBe(4);
+    expect(s.quotes).toEqual({ found: 4, notFound: 2, tooShort: 0, none: 0 });
     expect(s.seats).toEqual([
-      { participantId: "p-1", attacked: 0, broke: 0, narrowed: 0, held: 0, unsettled: 0 },
-      { participantId: "p-2", attacked: 4, broke: 2, narrowed: 1, held: 0, unsettled: 1 },
-      { participantId: "p-3", attacked: 2, broke: 0, narrowed: 0, held: 1, unsettled: 1 },
+      { participantId: "p-1", attacked: 0, outcomes: none },
+      {
+        participantId: "p-2",
+        attacked: 4,
+        outcomes: { ...none, landed: 1, partial: 1, conceded: 1, open: 1 },
+      },
+      { participantId: "p-3", attacked: 2, outcomes: { ...none, missed: 1, split: 1 } },
     ]);
     expect(s.untested).toEqual(["p-1"]);
   });
@@ -903,9 +989,9 @@ describe("summarizeLedger and formatLedgerTally", () => {
     expect(s.holdouts).toEqual(["a1"]);
   });
 
-  it("writes the tally in one line", () => {
+  it("writes the tally in one line, with the attacks nobody ruled on apart", () => {
     expect(formatLedgerTally(summarizeLedger(ledger, PANEL))).toBe(
-      "6 attacks · 2 landed · 1 partly landed · 1 missed · 2 unsettled",
+      "6 attacks · 1 landed · 1 partly landed · 1 missed · 1 bench split · 2 not ruled on (targets' own verdicts: 1 conceded, 1 not stated)",
     );
     const one: AttackLedger = { ...ledger, attacks: [attack({ outcome: "missed" })] };
     expect(formatLedgerTally(summarizeLedger(one, PANEL))).toBe(
@@ -914,20 +1000,98 @@ describe("summarizeLedger and formatLedgerTally", () => {
     expect(formatLedgerTally(summarizeLedger(emptyLedger(), PANEL))).toBe("No attacks recorded");
   });
 
-  it("maps every outcome to a fate and has a label for each", () => {
-    const fates: Record<AttackOutcome, string> = {
-      landed: "broke",
-      conceded: "broke",
-      partial: "narrowed",
-      narrowed: "narrowed",
-      missed: "held",
-      split: "unsettled",
-      disputed: "unsettled",
-      open: "unsettled",
+  it("never counts a target's own verdict as landed or missed: a two-seat run", () => {
+    // Two seats: whoever is not the attacker is the target, so nobody is uninvolved.
+    let duo = fileAttacks(emptyLedger(), {
+      round: 2,
+      attacker: P1,
+      defenders: [P2],
+      content:
+        'ATTACK 1\nTARGET: p-2\nQUOTE: "Splitting the database first removes most of the risk."\nSEVERITY: FATAL\nWHY: no',
+      priorResponses: R1.slice(0, 2),
+    });
+    duo = recordDefenses(duo, 2, [
+      resp("p-2", 2, "Fair point.\nVERDICT: CONCEDE\nCONFIDENCE: 35", as("defender")),
+    ]);
+    duo = fileAttacks(duo, {
+      round: 3,
+      attacker: P2,
+      defenders: [P1],
+      content:
+        'ATTACK 1\nTARGET: p-1\nQUOTE: "The legacy billing module cannot be patched safely."\nSEVERITY: MAJOR\nWHY: no',
+      priorResponses: R1.slice(0, 2),
+    });
+    duo = recordDefenses(duo, 3, [
+      resp("p-1", 3, "It was patched twice.\nVERDICT: REBUT\nCONFIDENCE: 80", as("defender")),
+    ]);
+    // Both write rulings anyway. Each took part in both exchanges, so none counts.
+    duo = recordRulings(duo, [
+      resp("p-1", 4, "RULING a1: LANDED\nRULING a2: MISSED\nCONFIDENCE: 85"),
+      resp("p-2", 4, "RULING a1: MISSED\nRULING a2: LANDED\nCONFIDENCE: 40"),
+    ]);
+    expect(duo.attacks.map((a) => [a.outcome, a.rulings.length])).toEqual([
+      ["conceded", 0],
+      ["disputed", 0],
+    ]);
+    const s = summarizeLedger(duo, [P1, P2]);
+    expect(s.ruled).toBe(0);
+    expect(s.outcomes).toMatchObject({ landed: 0, partial: 0, missed: 0, split: 0 });
+    const tally = formatLedgerTally(s);
+    expect(tally).toBe("2 attacks · none ruled on · targets' own verdicts: 1 conceded, 1 rebutted");
+    expect(tally).not.toMatch(/\d+ (landed|partly landed|missed)/);
+  });
+
+  it("never counts a target's own verdict as landed or missed: a final round without a ruling", () => {
+    const { ledger: afterRound2 } = ledgerAfterRound2();
+    // Three seats, so p-3 and p-2 could each have ruled on one exchange. Neither did.
+    const next = recordRulings(afterRound2, [
+      resp("p-3", 3, "RULING a1: LANDED", { error: "rate limited" }),
+      resp("p-2", 3, "My final position, no rulings.\nCONFIDENCE: 60"),
+    ]);
+    const s = summarizeLedger(next, PANEL);
+    expect(s.ruled).toBe(0);
+    expect(formatLedgerTally(s)).toBe(
+      "2 attacks · none ruled on · targets' own verdicts: 1 conceded, 1 rebutted",
+    );
+  });
+
+  it("lists the targets' own verdicts in a fixed order, leaving out what did not happen", () => {
+    expect(formatOwnVerdicts({ ...none, open: 2, disputed: 1, narrowed: 3, conceded: 1 })).toBe(
+      "1 conceded, 3 conceded in part, 1 rebutted, 2 not stated",
+    );
+    expect(formatOwnVerdicts({ ...none, landed: 4, split: 1 })).toBe("");
+  });
+
+  it("sorts every outcome into ruling or own verdict, in step with how outcomes are computed", () => {
+    const bench: Record<AttackOutcome, boolean> = {
+      landed: true,
+      partial: true,
+      missed: true,
+      split: true,
+      conceded: false,
+      narrowed: false,
+      disputed: false,
+      open: false,
     };
-    for (const [outcome, fate] of Object.entries(fates)) {
-      expect(claimFate(outcome as AttackOutcome)).toBe(fate);
+    for (const [outcome, ruled] of Object.entries(bench)) {
+      expect(isBenchOutcome(outcome as AttackOutcome)).toBe(ruled);
       expect(OUTCOME_LABELS[outcome as AttackOutcome].label.length).toBeGreaterThan(0);
+    }
+    // An attack has a bench outcome exactly when a seat that took no part ruled on it.
+    const verdicts: Array<DefenseVerdict | null> = [null, "concede", "partial", "rebut"];
+    const benches: BenchRuling[][] = [
+      [],
+      ["landed"],
+      ["missed"],
+      ["partial", "partial"],
+      ["landed", "missed"],
+      ["landed", "partial", "missed"],
+    ];
+    for (const defense of verdicts) {
+      for (const b of benches) {
+        const outcome = attackOutcome({ defense, rulings: rulings(...b) });
+        expect(isBenchOutcome(outcome)).toBe(b.length > 0);
+      }
     }
     expect(Object.keys(DEFENSE_LABELS)).toEqual(["concede", "partial", "rebut"]);
     expect(Object.keys(RULING_LABELS)).toEqual(["landed", "partial", "missed"]);
@@ -994,6 +1158,10 @@ describe("ledgerFromTranscript", () => {
       "narrowed",
       "open",
     ]);
+    // Nothing was ruled on, so the tally reports no attack as landed or missed.
+    expect(snapshotLedgerTally({ participants, rounds: rounds.slice(0, 3) })).toBe(
+      "4 attacks · none ruled on · targets' own verdicts: 1 conceded, 1 conceded in part, 1 rebutted, 1 not stated",
+    );
     // After the first attack round only: two attacks, nothing else yet.
     expect(ledgerFromTranscript(participants, rounds.slice(0, 2))?.attacks).toHaveLength(2);
   });
@@ -1266,6 +1434,15 @@ describe("buildAttackerUserPrompt", () => {
     expect(prompt).toContain(
       '- a2 (round 2) on p-3: "A dual-write window of six weeks is enough." — the target\'s verdict: CONCEDE',
     );
+    // An earlier attack that quoted nothing is listed as such, not as a quote reading "no quote".
+    const unquoted = buildAttackerUserPrompt({
+      question: "Rewrite or patch?",
+      defenders: [P1, P3],
+      priorResponses: responses,
+      ledger: { ...ledger, attacks: [attack({ quote: "", quoteVerified: false })] },
+      round: 3,
+    });
+    expect(unquoted).toContain("- a1 (round 2) on p-2: (no quote) — the target's verdict: none");
   });
 
   it("says so when a target has nothing on record", () => {
@@ -1312,7 +1489,28 @@ describe("buildDefenderUserPrompt", () => {
       ...base,
       attack: attack({ quote: "We should fire the whole team.", quoteVerified: false }),
     });
-    expect(prompt).toContain("This quote was not found in your statements");
+    expect(prompt).toContain(
+      'Quoted claim: "We should fire the whole team."\n(This quote was not found in your statements. If it misrepresents you, say so.)',
+    );
+  });
+
+  it("does not tell the defender a quote is missing when it was too short to check, or absent", () => {
+    // "for a year" is in p-2's opening, word for word.
+    const short = buildDefenderUserPrompt({
+      ...base,
+      attack: attack({ quote: "for a year", quoteVerified: false }),
+    });
+    expect(short).toContain(
+      'Quoted claim: "for a year"\n(This quote is too short to check against your statements. If it misrepresents you, say so.)',
+    );
+    expect(short).not.toContain("not found in your statements");
+    const unquoted = buildDefenderUserPrompt({
+      ...base,
+      attack: attack({ quote: "", quoteVerified: false }),
+    });
+    expect(unquoted).toContain("(The attacker quoted no claim.)\nWhy it fails");
+    expect(unquoted).not.toContain("Quoted claim");
+    expect(unquoted).not.toContain("not found in your statements");
   });
 
   it("includes the seat's latest statement from the second stress round on", () => {
@@ -1478,6 +1676,7 @@ describe("buildFinalUserPrompt", () => {
       attacks: [
         attack({ id: "a1", targetId: "p-2", quote: "", quoteVerified: false, argument: "" }),
         attack({ id: "a2", targetId: "p-3", quoteVerified: false }),
+        attack({ id: "a3", targetId: "p-3", round: 3, quote: "six weeks", quoteVerified: false }),
       ],
       unparsedRounds: [],
       dropped: 0,
@@ -1495,10 +1694,16 @@ describe("buildFinalUserPrompt", () => {
     });
     expect(prompt).toContain("[p-2 — no opening position on record]");
     expect(prompt).toContain("[p-3 — no opening position on record]");
-    expect(prompt).toContain("Quoted claim: (none)");
-    expect(prompt).toContain("Attack: (no reason given)");
+    // No quote, a quote that is missing and a quote too short to check are three things.
+    expect(prompt).toContain("Quoted claim: (none)\nAttack: (no reason given)");
+    expect(prompt).toContain(
+      'Quoted claim: "Splitting the database first removes most of the risk." (not found in the target\'s text)\n',
+    );
+    expect(prompt).toContain(
+      'Quoted claim: "six weeks" (too short to check against the target\'s text)\n',
+    );
+    expect(prompt.match(/not found in the target's text/g)).toHaveLength(1);
     expect(prompt).toContain("Defense by p-2: (no reply)");
-    expect(prompt).toContain("(not found in the target's text)");
     expect(prompt).toContain("Defense by p-3: (no reply: the call failed)");
   });
 });
@@ -1583,6 +1788,7 @@ describe("judge prompt", () => {
         attacks: [
           attack({ quoteVerified: false, severity: null, attackerId: "ghost" }),
           attack({ id: "a2", quote: "", quoteVerified: false, argument: "" }),
+          attack({ id: "a3", quote: "for a year", quoteVerified: false }),
         ],
         unparsedRounds: [],
         dropped: 0,
@@ -1592,9 +1798,15 @@ describe("judge prompt", () => {
     expect(text).toContain(
       "a1 · OUTCOME: NO OUTCOME STATED · round 2 · attacker ghost → target p-2",
     );
-    expect(text).toContain("(NOT found in the target's text)");
-    expect(text).toContain("quoted claim: (none)");
-    expect(text).toContain("attack: (no reason given)");
+    expect(text).toContain(
+      '  quoted claim: "Splitting the database first removes most of the risk." (NOT found in the target\'s text)\n',
+    );
+    // An attack without a quote has nothing that could be "not found".
+    expect(text).toContain("  quoted claim: (none)\n  attack: (no reason given)");
+    expect(text).toContain(
+      '  quoted claim: "for a year" (too short to check against the target\'s text)\n',
+    );
+    expect(text.match(/NOT found in the target's text/g)).toHaveLength(1);
     expect(text).toContain(
       [
         "  decided by: nobody. Neither the target nor another seat said how it ended",

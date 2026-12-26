@@ -11,21 +11,26 @@
 //
 // The numbers here are counted from what the seats wrote; nothing is
 // filled in. A verdict or ruling nobody wrote shows as "not stated".
+// "Landed", "partly landed" and "missed" count rulings by seats that
+// took no part in the exchange and nothing else: what a target said
+// about an attack on itself is shown as its own verdict, apart.
 
 import { AlertTriangle, ArrowRight, CheckCircle2 } from "lucide-react";
 import { useId, useMemo, type ReactNode } from "react";
 import {
   DEFENSE_LABELS,
+  MIN_QUOTE_MATCH_CHARS,
   OUTCOME_LABELS,
   RULING_LABELS,
-  claimFate,
   formatLedgerTally,
+  formatOwnVerdicts,
+  isBenchOutcome,
+  quoteCheck,
   summarizeLedger,
-  type ClaimFate,
   type SeatStress,
 } from "@/lib/red-team";
 import { useArenaStore } from "@/lib/store";
-import type { Attack, BenchRuling, DefenseVerdict, Participant } from "@/lib/types";
+import type { Attack, AttackOutcome, BenchRuling, DefenseVerdict, Participant } from "@/lib/types";
 import { Badge, PersonaDot, type BadgeTone } from "@/components/ui";
 import { BriefSection, MutedNote } from "./BriefSection";
 import type { JumpTarget } from "./navigation";
@@ -37,11 +42,15 @@ export interface AttackLedgerProps {
 
 const TITLE = "Stress test";
 
-const FATE_TONE: Record<ClaimFate, BadgeTone> = {
-  broke: "danger",
+const OUTCOME_TONE: Record<AttackOutcome, BadgeTone> = {
+  landed: "danger",
+  partial: "warning",
+  missed: "success",
+  split: "neutral",
+  conceded: "danger",
   narrowed: "warning",
-  held: "success",
-  unsettled: "neutral",
+  disputed: "neutral",
+  open: "neutral",
 };
 
 const DEFENSE_TONE: Record<DefenseVerdict, BadgeTone> = {
@@ -56,28 +65,56 @@ const RULING_TONE: Record<BenchRuling, BadgeTone> = {
   missed: "success",
 };
 
-const STATS: Array<{ fate: ClaimFate; label: string }> = [
-  { fate: "broke", label: "Landed" },
-  { fate: "narrowed", label: "Partly landed" },
-  { fate: "held", label: "Missed" },
-  { fate: "unsettled", label: "Unsettled" },
+type Stat = { outcome: AttackOutcome; label: string };
+
+/** What the seats that took no part ruled. Shown once any of them has. */
+const BENCH_STATS: Stat[] = [
+  { outcome: "landed", label: "Landed" },
+  { outcome: "partial", label: "Partly landed" },
+  { outcome: "missed", label: "Missed" },
+  { outcome: "split", label: "Bench split" },
 ];
+
+/** What the targets said themselves. Shown while nobody else has ruled. */
+const OWN_STATS: Stat[] = [
+  { outcome: "conceded", label: "Conceded" },
+  { outcome: "narrowed", label: "Conceded in part" },
+  { outcome: "disputed", label: "Rebutted" },
+  { outcome: "open", label: "No verdict" },
+];
+
+/** How an attack nobody ruled on ended, in the words of a note. */
+const OWN_VERDICT_NOTE: Partial<Record<AttackOutcome, string>> = {
+  conceded: "the target conceded",
+  narrowed: "the target conceded in part",
+  disputed: "the target rebutted",
+  open: "no verdict stated",
+};
 
 const plural = (n: number, one: string, many = `${one}s`) => (n === 1 ? one : many);
 
-/** "2 attacks: 1 partly landed, 1 missed" — only what happened, no row of zeros. */
+/**
+ * "2 attacks: 1 partly landed, 1 missed" — only what happened, no row of
+ * zeros. Attacks nobody ruled on are listed apart, by the seat's own
+ * verdict: "2 attacks: 1 landed; not ruled on: 1 conceded".
+ */
 export function seatLine(s: SeatStress): string {
   if (s.attacked === 0) return "not attacked";
-  const parts = [
-    [s.broke, "landed"],
-    [s.narrowed, "partly landed"],
-    [s.held, "missed"],
-    [s.unsettled, "unsettled"],
-  ] as const;
-  return `${s.attacked} ${plural(s.attacked, "attack")}: ${parts
+  const ruled = (
+    [
+      [s.outcomes.landed, "landed"],
+      [s.outcomes.partial, "partly landed"],
+      [s.outcomes.missed, "missed"],
+      [s.outcomes.split, "bench split"],
+    ] as const
+  )
     .filter(([n]) => n > 0)
     .map(([n, label]) => `${n} ${label}`)
-    .join(", ")}`;
+    .join(", ");
+  const own = formatOwnVerdicts(s.outcomes);
+  const head = `${s.attacked} ${plural(s.attacked, "attack")}`;
+  if (!own) return `${head}: ${ruled}`;
+  return ruled ? `${head}: ${ruled}; not ruled on: ${own}` : `${head}, none ruled on: ${own}`;
 }
 
 export default function AttackLedger({ onJump }: AttackLedgerProps) {
@@ -112,6 +149,19 @@ export default function AttackLedger({ onJump }: AttackLedgerProps) {
   const noBench = participants.length < 3;
 
   const notes: ReactNode[] = [];
+  // The counts at the top are rulings. An attack nobody ruled on is not in
+  // them, so name it here with what its target said.
+  const ruledAny = summary.ruled > 0;
+  const unruled = ledger.attacks.filter((a) => !isBenchOutcome(a.outcome));
+  if (!isRunning && ruledAny && unruled.length > 0) {
+    notes.push(
+      <>
+        {unruled.length} {plural(unruled.length, "attack was", "attacks were")} not ruled on by a
+        seat that took no part, so {plural(unruled.length, "it is", "they are")} not counted above:{" "}
+        {unruled.map((a) => `${a.id} (${OWN_VERDICT_NOTE[a.outcome]})`).join(", ")}.
+      </>,
+    );
+  }
   for (const { round, attackerId } of ledger.unparsedRounds) {
     const failed = rounds
       .find((r) => r.number === round)
@@ -125,12 +175,27 @@ export default function AttackLedger({ onJump }: AttackLedgerProps) {
       </>,
     );
   }
-  if (summary.unverified > 0) {
+  const notFound = summary.quotes.notFound;
+  if (notFound > 0) {
     notes.push(
       <>
-        {summary.unverified} {plural(summary.unverified, "attack quotes", "attacks quote")} text
-        that is not in the target&apos;s own statements. Read{" "}
-        {plural(summary.unverified, "it", "them")} as a possible strawman.
+        {notFound} {plural(notFound, "attack quotes", "attacks quote")} text that is not in the
+        target&apos;s own statements. Read {plural(notFound, "it", "them")} as a possible strawman.
+      </>,
+    );
+  }
+  // No quote, or one too short to check: nothing was verified, and nothing
+  // was found missing either. Say that, and not "strawman".
+  const unchecked = ledger.attacks.filter((a) => {
+    const check = quoteCheck(a);
+    return check === "none" || check === "tooShort";
+  });
+  if (unchecked.length > 0) {
+    notes.push(
+      <>
+        {unchecked.length} {plural(unchecked.length, "attack")} (
+        {unchecked.map((a) => a.id).join(", ")}) could not be checked against the target&apos;s own
+        statements: no quote, or one too short to check.
       </>,
     );
   }
@@ -160,14 +225,14 @@ export default function AttackLedger({ onJump }: AttackLedgerProps) {
       </>,
     );
   }
-  if (!isRunning && noBench && summary.total > 0) {
-    notes.push(
-      <>
-        With two seats nobody is uninvolved, so there are no rulings: outcomes are the target&apos;s
-        own verdicts.
-      </>,
-    );
-  }
+  const stats = ruledAny ? BENCH_STATS : OWN_STATS;
+  const statsCaption = ruledAny
+    ? "Counted from the rulings of seats that took no part in the exchange."
+    : noBench
+      ? `The targets' own verdicts${isRunning ? " so far" : ""}. With two seats nobody is uninvolved, so no attack is ruled on.`
+      : isRunning
+        ? "The targets' own verdicts so far. The seats that took no part rule in the final round."
+        : "The targets' own verdicts. No seat that took no part ruled on these attacks.";
 
   return (
     <BriefSection
@@ -180,16 +245,21 @@ export default function AttackLedger({ onJump }: AttackLedgerProps) {
       }
     >
       <p className="sr-only">{formatLedgerTally(summary)}</p>
-      <dl aria-hidden className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-        {STATS.map(({ fate, label }) => (
-          <div key={fate} className="rounded-control border border-border px-3 py-2">
-            <dt className="text-[13px] text-fg-muted">{label}</dt>
-            <dd className="text-2xl font-semibold leading-tight tabular-nums text-fg">
-              {summary.fates[fate]}
-            </dd>
-          </div>
-        ))}
-      </dl>
+      {summary.total > 0 && (
+        <div className="space-y-1.5">
+          <dl aria-hidden className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            {stats.map(({ outcome, label }) => (
+              <div key={outcome} className="rounded-control border border-border px-3 py-2">
+                <dt className="text-[13px] text-fg-muted">{label}</dt>
+                <dd className="text-2xl font-semibold leading-tight tabular-nums text-fg">
+                  {summary.outcomes[outcome]}
+                </dd>
+              </div>
+            ))}
+          </dl>
+          <p className="text-[13px] text-fg-muted">{statsCaption}</p>
+        </div>
+      )}
 
       {summary.total > 0 && (
         <div>
@@ -302,6 +372,12 @@ function AttackCard({
   const outcome = OUTCOME_LABELS[attack.outcome];
   const settled = attack.outcome !== "open";
   const targetName = nameOf(attack.targetId);
+  const check = quoteCheck(attack);
+  // Mid-run the badge shows the target's own verdict; the rulings are still to come.
+  const outcomeTitle =
+    benchPending && !noBench && !isBenchOutcome(attack.outcome)
+      ? "The target's own verdict so far. The seats that took no part rule in the final round."
+      : outcome.description;
 
   return (
     <li className="space-y-2.5 rounded-control border border-border p-3">
@@ -327,7 +403,7 @@ function AttackCard({
         )}
         <span className="ml-auto">
           {settled || !benchPending ? (
-            <Badge tone={FATE_TONE[claimFate(attack.outcome)]} title={outcome.description}>
+            <Badge tone={OUTCOME_TONE[attack.outcome]} title={outcomeTitle}>
               {outcome.label}
             </Badge>
           ) : (
@@ -336,34 +412,47 @@ function AttackCard({
         </span>
       </div>
 
-      {attack.quote ? (
+      {check === "none" ? (
+        <p className="inline-flex items-center gap-1 text-[13px] text-warning">
+          <AlertTriangle aria-hidden className="h-3.5 w-3.5 shrink-0" />
+          The attacker quoted no claim
+        </p>
+      ) : (
         <div className="space-y-1">
           <blockquote className="border-l-2 border-border-strong pl-3 text-sm italic leading-relaxed text-fg">
             {attack.quote}
           </blockquote>
-          {attack.quoteVerified && attack.quoteRound !== undefined ? (
+          {check === "found" && attack.quoteRound !== undefined ? (
             <button
               type="button"
               onClick={() =>
                 onJump({ round: attack.quoteRound as number, participantId: attack.targetId })
               }
-              className="inline-flex items-center gap-1 text-[13px] text-fg-muted hover:text-fg hover:underline"
+              className="inline-flex items-center gap-1 text-left text-[13px] text-fg-muted hover:text-fg hover:underline"
             >
-              <CheckCircle2 aria-hidden className="h-3.5 w-3.5 text-success" />
+              <CheckCircle2 aria-hidden className="h-3.5 w-3.5 shrink-0 text-success" />
               Found in {targetName}&apos;s round {attack.quoteRound} statement
             </button>
+          ) : check === "found" ? (
+            <p className="inline-flex items-center gap-1 text-[13px] text-fg-muted">
+              <CheckCircle2 aria-hidden className="h-3.5 w-3.5 shrink-0 text-success" />
+              Found in {targetName}&apos;s statements
+            </p>
+          ) : check === "tooShort" ? (
+            <p
+              className="inline-flex items-center gap-1 text-[13px] text-warning"
+              title={`Under ${MIN_QUOTE_MATCH_CHARS} characters once reduced to its words. A quote that short is in almost any text, so it is not checked.`}
+            >
+              <AlertTriangle aria-hidden className="h-3.5 w-3.5 shrink-0" />
+              Quote too short to check against {targetName}&apos;s statements
+            </p>
           ) : (
             <p className="inline-flex items-center gap-1 text-[13px] text-warning">
-              <AlertTriangle aria-hidden className="h-3.5 w-3.5" />
+              <AlertTriangle aria-hidden className="h-3.5 w-3.5 shrink-0" />
               Quote not found in {targetName}&apos;s statements
             </p>
           )}
         </div>
-      ) : (
-        <p className="inline-flex items-center gap-1 text-[13px] text-warning">
-          <AlertTriangle aria-hidden className="h-3.5 w-3.5" />
-          The attacker quoted no claim
-        </p>
       )}
 
       {attack.argument && (
