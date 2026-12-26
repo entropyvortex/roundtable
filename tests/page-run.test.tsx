@@ -8,6 +8,7 @@ import { useArenaStore, DEFAULT_OPTIONS } from "@/lib/store";
 import { clearHistory, listRuns } from "@/lib/history";
 import * as session from "@/lib/session";
 import { ledgerFromTranscript } from "@/lib/red-team";
+import { SSE_HEARTBEAT } from "@/lib/route-guards";
 import { saveCompletedRun } from "@/components/history/useHistory";
 import type { Attack, ConsensusEvent } from "@/lib/types";
 import { FIXTURE_SNAPSHOT } from "./fixtures/snapshot";
@@ -170,6 +171,23 @@ describe("HomePage — run", () => {
     live.close();
     await waitFor(() => expect(useArenaStore.getState().finalScore).toBe(61));
     expect(useArenaStore.getState().isRunning).toBe(false);
+  });
+
+  it("skips the server's keep-alive lines, also one split across two chunks", async () => {
+    await renderPage();
+    const live = await startRun();
+    const events = completeRun({ score: 61 });
+    const last = events.pop()!;
+    live.push(SSE_HEARTBEAT);
+    live.push(events);
+    live.push(SSE_HEARTBEAT.slice(0, 7));
+    live.push(SSE_HEARTBEAT.slice(7));
+    live.push([last]);
+    live.close();
+    await waitFor(() => expect(useArenaStore.getState().finalScore).toBe(61));
+    expect(useArenaStore.getState().isRunning).toBe(false);
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(listRuns()).toHaveLength(1);
   });
 
   it("reports a failed claim extraction without failing the run", async () => {

@@ -90,7 +90,7 @@ High average confidence with low variance yields a high score. Disagreement (hig
 
 **Judge synthesis (optional):** When "Judge synthesis" is enabled, a dedicated non-voting model reads every participant's final-round response and produces a structured synthesis with four sections: **Majority Position**, **Minority Positions**, **Unresolved Disputes**, and **Synthesis Confidence**. The judge is forbidden from picking a winner or collapsing conditional minority views into the majority. Its output streams live to the UI and is included in all exports.
 
-**Cost meter.** Every call is attributed to a participant and priced against the client-side table in `lib/pricing.ts`. The live meter shows total tokens (in/out) and estimated USD; totals include the judge. When the Vercel AI SDK reports token usage, the meter uses it directly; otherwise it falls back to a 4-chars-per-token heuristic.
+**Cost meter.** Every call is attributed to a participant and priced against the client-side table in `lib/pricing.ts`. The live meter shows total tokens (in/out) and estimated USD; totals include the judge. When the provider reports token usage, the meter uses it directly; otherwise it falls back to a 4-chars-per-token heuristic. Thinking and reasoning tokens are billed as output and are counted as output, also where a provider reports them apart from its completion tokens. A model the table does not know is priced at $0, and the pre-run estimate names it as unpriced; the cost cap cannot hold for such a model until `lib/pricing.ts` has an entry for it.
 
 **Provider error resilience.** When a participant's underlying provider call fails — wrong base URL, invalid API key, unknown model, upstream outage, 404 from a mismatched endpoint, you name it — the engine catches the error via the Vercel AI SDK's `onError` callback, formats it with the HTTP status code when available, logs the full error object server-side, and emits a `participant-end` event with an `error` field. The client renders that response as a red error card with the upstream message (not the usual content card), fires a toast identifying which provider/model broke, and **excludes the errored response from both the consensus score and the disagreement ledger**, so one broken provider can no longer tank the run. The remaining participants continue normally.
 
@@ -408,14 +408,14 @@ RoundTable uses a single `AI_PROVIDERS` environment variable containing a JSON a
     "name": "Grok",
     "baseUrl": "https://api.x.ai/v1",
     "apiKey": "env:GROK_API_KEY",
-    "models": ["grok-3", "grok-4-0709"]
+    "models": ["grok-4.7"]
   },
   {
     "id": "claude",
     "name": "Claude",
     "baseUrl": "https://api.anthropic.com/v1",
     "apiKey": "env:ANTHROPIC_API_KEY",
-    "models": ["claude-sonnet-4-20250514"]
+    "models": ["claude-opus-5-6"]
   },
   {
     "id": "openai",
@@ -438,22 +438,56 @@ The `apiKey` field supports two formats:
 
 API keys are resolved server-side only and never exposed to the browser. All AI calls go through Next.js API routes.
 
-### Endpoint compatibility
+### How each provider is called
 
-All consensus calls go through the **OpenAI chat completions** endpoint (`POST /chat/completions`), not the newer OpenAI Responses API. This is deliberate: `/chat/completions` is the one endpoint every provider's OpenAI-compat shim actually implements. In code we pin this by using `provider.chat(modelId)` instead of the default `provider(modelId)` — the latter targets `/responses`, which is OpenAI-only.
+**Claude.** A provider whose `baseUrl` is on `anthropic.com` is called through Anthropic's Messages API with Anthropic's SDK (`lib/anthropic-caller.ts`). The base URL can be written with or without `/v1`. For each model RoundTable asks the Models API once what the model accepts, and sends only that:
+
+- No `temperature`. Current Claude models reject it.
+- Adaptive thinking, for every model that supports it.
+- The provider's `effort`, if the entry sets one (see below).
+- An output limit with room for thinking, which counts against it (see below).
+
+When the model declines to answer, that seat shows the refusal as an error. RoundTable does not use Anthropic's refusal fallbacks: a seat answered by a different model from the one on its card would mislead the reader.
+
+**Every other provider** is called through the **OpenAI chat completions** endpoint (`POST /chat/completions`), not the newer OpenAI Responses API. This is deliberate: `/chat/completions` is the one endpoint every provider's OpenAI-compat shim actually implements. In code we pin this by using `provider.chat(modelId)` instead of the default `provider(modelId)` — the latter targets `/responses`, which is OpenAI-only.
 
 That means your `baseUrl` should be the provider's base that serves `/chat/completions`:
 
-| Provider   | Base URL                         | Notes                                                                                                                                                                   |
-| ---------- | -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| OpenAI     | `https://api.openai.com/v1`      | Native endpoint.                                                                                                                                                        |
-| Anthropic  | `https://api.anthropic.com/v1`   | Requires Anthropic's [OpenAI-SDK compatibility layer](https://docs.anthropic.com/en/api/openai-sdk). Models include `claude-sonnet-4-20250514`, `claude-opus-4-1`, etc. |
-| xAI (Grok) | `https://api.x.ai/v1`            | Native OpenAI-compatible.                                                                                                                                               |
-| Groq       | `https://api.groq.com/openai/v1` | Native OpenAI-compatible.                                                                                                                                               |
-| Together   | `https://api.together.xyz/v1`    | Native OpenAI-compatible.                                                                                                                                               |
-| Mistral    | `https://api.mistral.ai/v1`      | Native OpenAI-compatible.                                                                                                                                               |
+| Provider   | Base URL                         | Notes                                                |
+| ---------- | -------------------------------- | ---------------------------------------------------- |
+| OpenAI     | `https://api.openai.com/v1`      | Native endpoint.                                     |
+| Anthropic  | `https://api.anthropic.com/v1`   | Called through the Messages API, as described above. |
+| xAI (Grok) | `https://api.x.ai/v1`            | Native OpenAI-compatible.                            |
+| Groq       | `https://api.groq.com/openai/v1` | Native OpenAI-compatible.                            |
+| Together   | `https://api.together.xyz/v1`    | Native OpenAI-compatible.                            |
+| Mistral    | `https://api.mistral.ai/v1`      | Native OpenAI-compatible.                            |
 
-If a provider only ships a dedicated SDK with no `/chat/completions` shim, it is not currently supported.
+If any other provider only ships a dedicated SDK with no `/chat/completions` shim, it is not currently supported.
+
+### Effort and output limit
+
+Two optional fields on a provider entry apply to every call to that provider's models, whichever engine makes the call:
+
+| Field             | What it sets                                                                                                                                                                                                                       | When it is left out                                                                                                                                                              |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `effort`          | Reasoning effort. Claude takes `low`, `medium`, `high`, `xhigh` or `max` (sent as `output_config.effort`). An OpenAI-compatible provider takes `none`, `minimal`, `low`, `medium`, `high` or `xhigh` (sent as `reasoning_effort`). | Nothing is sent and the model runs at its provider's default.                                                                                                                    |
+| `maxOutputTokens` | The output-token limit of one call.                                                                                                                                                                                                | 1,500, the engine's limit for a visible answer. A Claude model with adaptive thinking gets 64,000, since thinking counts against the limit. Never above the model's own maximum. |
+
+```json
+{
+  "id": "claude",
+  "name": "Claude",
+  "baseUrl": "https://api.anthropic.com/v1",
+  "apiKey": "env:ANTHROPIC_API_KEY",
+  "models": ["claude-opus-5-6"],
+  "effort": "high"
+}
+```
+
+- **A level the model does not take is an error on that seat**, with the levels it does take. RoundTable does not run at another effort without saying so.
+- **Effort belongs to the operator, not to whoever opens the page**, because it decides what a run costs. To offer one provider at two efforts, add two entries with different `id`s.
+- **Higher effort means longer and costlier calls.** In a four-seat, four-round Red team run with Claude Fable 5.2 and Grok 4.7 at their top effort, single calls took up to ten minutes, the run took 28, and one Claude answer used 40,000 output tokens, nearly all of them thinking. The cost meter counts those tokens. The pre-run estimate assumes at most 1,500 output tokens per call and is far too low for such a run.
+- **Providers differ on whether reasoning counts against the output limit.** Claude's does. xAI's did not when tested. If a reasoning model's answers arrive cut off, raise `maxOutputTokens` for its provider.
 
 ### Adding a New Provider
 
@@ -538,7 +572,8 @@ components/
 lib/
   consensus-engine.ts        CVP + Blind Jury + Adversarial Red Team orchestration on ai-consensus-core primitives
   red-team.ts                Red team protocol, pure: prompts, attack / verdict / ruling parsers, quote check, attack ledger
-  core-caller.ts             ai-consensus-core ModelCaller over the Vercel AI SDK (streaming, usage, abort)
+  core-caller.ts             ai-consensus-core ModelCaller: OpenAI-compatible providers over the Vercel AI SDK (streaming, usage, abort)
+  anthropic-caller.ts        Claude through Anthropic's Messages API: per-model capabilities, thinking, effort, refusals
   compare-attempts.ts        Compare attempts on ai-consensus-core's AdjudicationEngine; attempt validation
   route-guards.ts            Rate limiter and server-side participant rebuild (personas, models, ids) shared by the API routes
   providers.ts               Server-side provider resolution (parses AI_PROVIDERS)
@@ -568,16 +603,16 @@ The consensus engine runs entirely server-side. Each round streams responses via
 
 ## Tech Stack
 
-| Layer          | Technology                                              |
-| -------------- | ------------------------------------------------------- |
-| Framework      | Next.js 15 (App Router, React 19)                       |
-| Language       | TypeScript (strict mode)                                |
-| Styling        | Tailwind CSS on CSS-variable design tokens (light/dark) |
-| State          | Zustand (granular selectors for performance)            |
-| AI Integration | Vercel AI SDK (`@ai-sdk/openai` compatible adapters)    |
-| Markdown       | react-markdown + remark-gfm                             |
-| Icons          | lucide-react                                            |
-| Toasts         | Sonner                                                  |
+| Layer          | Technology                                                                                           |
+| -------------- | ---------------------------------------------------------------------------------------------------- |
+| Framework      | Next.js 15 (App Router, React 19)                                                                    |
+| Language       | TypeScript (strict mode)                                                                             |
+| Styling        | Tailwind CSS on CSS-variable design tokens (light/dark)                                              |
+| State          | Zustand (granular selectors for performance)                                                         |
+| AI Integration | Vercel AI SDK (`@ai-sdk/openai` compatible adapters); Anthropic SDK (`@anthropic-ai/sdk`) for Claude |
+| Markdown       | react-markdown + remark-gfm                                                                          |
+| Icons          | lucide-react                                                                                         |
+| Toasts         | Sonner                                                                                               |
 
 ---
 
@@ -586,6 +621,8 @@ The consensus engine runs entirely server-side. Each round streams responses via
 [![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https://github.com/entropyvortex/roundtable)
 
 Set your environment variables (`GROK_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `AI_PROVIDERS`) in the Vercel dashboard. No database or external services required.
+
+**Run time.** A run is one request, and a hosted deployment ends a request after a fixed time: the API routes ask for 300 seconds (`maxDuration`). That is not enough for every run. Three-seat, three-round Red team runs against live providers took from under two minutes at low effort to nine minutes, and a four-seat, four-round run at top effort took 28. When the host ends a run early, the page says that the stream ended before the run finished and keeps the answers that had arrived. Nothing in the app can lift a host's limit: for long runs use fewer rounds or seats, a lower `effort`, or run RoundTable on your own server (`pnpm build && pnpm start`), where no such limit applies. While a model is thinking the server sends a keep-alive line every 15 seconds, so that a proxy in front of the app does not close the connection as idle.
 
 ---
 

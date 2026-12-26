@@ -11,6 +11,28 @@ import { composeCustomPersona, getPersona, sanitizeCustomPersonaSpec } from "./p
 import { findResolvedModel } from "./providers";
 import { compactId } from "./red-team";
 
+/** How often an open event stream sends a comment line. */
+export const SSE_HEARTBEAT_MS = 15_000;
+
+/** An SSE comment: every reader skips it, this app's included. */
+export const SSE_HEARTBEAT = ": keep-alive\n\n";
+
+/**
+ * Keep an event stream from going silent. A model working at high effort can
+ * think for minutes before its first word (one live call took over ten), and
+ * a proxy in front of the app may close a connection that carries nothing for
+ * that long. Returns the function that stops the heartbeat.
+ */
+export function startSseHeartbeat(
+  send: (chunk: string) => void,
+  intervalMs = SSE_HEARTBEAT_MS,
+): () => void {
+  const timer = setInterval(() => send(SSE_HEARTBEAT), intervalMs);
+  // A heartbeat must never be what keeps the process running.
+  if (typeof timer === "object" && "unref" in timer) timer.unref();
+  return () => clearInterval(timer);
+}
+
 /** JSON error response with the given status. */
 export function jsonError(message: string, status = 400): Response {
   return new Response(JSON.stringify({ error: message }), {

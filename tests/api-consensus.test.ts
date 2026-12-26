@@ -375,6 +375,48 @@ describe("POST /api/consensus", () => {
     expect(output).toContain("explode");
   });
 
+  it("keeps the stream alive while the engine has nothing to send, and stops when it ends", async () => {
+    vi.useFakeTimers();
+    try {
+      const { runConsensus } = await import("@/lib/consensus-engine");
+      let finish!: () => void;
+      (runConsensus as ReturnType<typeof vi.fn>).mockImplementationOnce(
+        async (_prompt, _participants, _options, emit) => {
+          // A model thinking: no event for a long while.
+          await new Promise<void>((resolve) => (finish = resolve));
+          emit({ type: "consensus-complete", finalScore: 80, summary: "done" });
+        },
+      );
+
+      const response = await POST(
+        makeRequest({
+          prompt: "test",
+          participants: [{ id: "p-1", modelInfo: { id: "t:m" }, persona: { id: "test" } }],
+          rounds: 1,
+        }),
+      );
+      const reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+
+      await vi.advanceTimersByTimeAsync(31_000);
+      expect(decoder.decode((await reader.read()).value)).toBe(": keep-alive\n\n");
+      expect(decoder.decode((await reader.read()).value)).toBe(": keep-alive\n\n");
+
+      finish();
+      let rest = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        rest += decoder.decode(value);
+      }
+      expect(rest).toContain('"type":"consensus-complete"');
+      expect(rest).not.toContain("keep-alive");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("returns 429 when rate limit is exceeded for a single IP", async () => {
     const fixedIp = "rate-limit-test-ip";
     const makeFixed = () =>

@@ -1,5 +1,35 @@
-import { describe, it, expect } from "vitest";
-import { safeParticipantId } from "@/lib/route-guards";
+import { describe, it, expect, vi, afterEach } from "vitest";
+import {
+  SSE_HEARTBEAT,
+  SSE_HEARTBEAT_MS,
+  safeParticipantId,
+  startSseHeartbeat,
+} from "@/lib/route-guards";
+
+describe("startSseHeartbeat", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("sends a comment line at each interval until it is stopped", () => {
+    vi.useFakeTimers();
+    const sent: string[] = [];
+    const stop = startSseHeartbeat((chunk) => sent.push(chunk));
+    expect(sent).toEqual([]);
+
+    vi.advanceTimersByTime(SSE_HEARTBEAT_MS * 3);
+    expect(sent).toEqual([SSE_HEARTBEAT, SSE_HEARTBEAT, SSE_HEARTBEAT]);
+
+    stop();
+    vi.advanceTimersByTime(SSE_HEARTBEAT_MS * 3);
+    expect(sent).toHaveLength(3);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("is a line an SSE reader skips: a comment, ended like an event", () => {
+    expect(SSE_HEARTBEAT.startsWith(":")).toBe(true);
+    expect(SSE_HEARTBEAT.endsWith("\n\n")).toBe(true);
+    expect(SSE_HEARTBEAT).not.toContain("data:");
+  });
+});
 
 describe("safeParticipantId", () => {
   const taken = (...ids: string[]) => new Set(ids);

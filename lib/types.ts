@@ -11,7 +11,22 @@ export interface ProviderConfig {
   baseUrl: string;
   apiKey: string; // "env:VAR_NAME" or literal
   models?: string[]; // optional — if omitted, models are fetched from the provider API
+  /**
+   * Reasoning effort for every call to this provider's models. Sent as
+   * `output_config.effort` to Claude and as `reasoning_effort` to an
+   * OpenAI-compatible provider. Omitted: the provider's own default.
+   */
+  effort?: string;
+  /**
+   * Output-token limit for every call to this provider's models, in place of
+   * the engine's. A provider that counts reasoning against the limit needs
+   * room for both.
+   */
+  maxOutputTokens?: number;
 }
+
+/** How a provider's models are called: its API and the entry's optional settings. */
+export type ProviderCallSettings = Pick<ResolvedModel, "api" | "effort" | "maxOutputTokens">;
 
 /** A resolved model ready for API calls (never exposed to client) */
 export interface ResolvedModel {
@@ -20,6 +35,15 @@ export interface ResolvedModel {
   modelId: string;
   baseUrl: string;
   apiKey: string; // resolved actual key
+  /**
+   * Set when the provider is reached through Anthropic's Messages API and
+   * not through an OpenAI-compatible endpoint (decided by its base URL).
+   */
+  api?: "anthropic";
+  /** From the provider entry; see `ProviderConfig`. */
+  effort?: string;
+  /** From the provider entry; see `ProviderConfig`. */
+  maxOutputTokens?: number;
 }
 
 /** Client-safe model info (no secrets) */
