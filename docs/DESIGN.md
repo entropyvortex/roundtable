@@ -59,7 +59,7 @@ The estimate was checked against four live runs with Claude Fable 5.2 at `max` a
 | Blind jury, 3 seats         | $0.76–2.63 · 3.2 min   | $1.29 · 7.2 min  | $0.12–0.13 · 0.8 min |
 | Red team, 4 rounds, 4 seats | $6.77–23.73 · 16.9 min | $6.87 · 27.8 min | $1.01–1.23 · 2.9 min |
 
-"Billed" is the tokens each provider reported, at list prices. Three of the four bills fall inside the range; the Debate cost a third of the low figure, because its two thinking calls thought far less than the mean. The minutes are still about half of what the runs took: most of the gap is the Grok seats' reasoning time, which is not counted.
+"Billed" is the tokens each provider reported, at list prices. The thinking figures were taken from the Claude calls of these same runs, so this shows how well the figures fit, not how well they predict. Three of the four bills fall inside the range; the Debate cost a third of the low figure, because its two thinking calls thought far less than the mean. The minutes are still about half of what the runs took: most of the gap is the Grok seats' reasoning time, which is not counted.
 
 ## Tests
 

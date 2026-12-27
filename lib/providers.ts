@@ -330,7 +330,11 @@ export function getResolvedModels(): ResolvedModel[] {
  * (`claudeOutputLimit`): what the estimate prices is what is sent. Its facts
  * come from the provider's list when that carried them, else from the lookup
  * the caller makes before a first call. Any other provider's limit bounds the
- * visible answer; whether it also bounds reasoning is not known here.
+ * visible answer; whether it also bounds reasoning is not known here, so its
+ * effort is passed on for the estimate to name the model as not fully counted.
+ * A Claude model's effort is passed on only when the model thinks: thinking is
+ * the one way an effort changes its bill, and Anthropic bills nothing outside
+ * the limit.
  */
 async function outputProfile(
   model: ResolvedModel,
@@ -345,10 +349,11 @@ async function outputProfile(
     };
   }
   const facts = listedFacts ?? (await claudeModelFacts(model).catch(() => null));
+  const thinks = claudeThinks(facts);
   return {
     outputLimit: claudeOutputLimit(model, facts, ENGINE_MAX_OUTPUT_TOKENS),
-    thinks: claudeThinks(facts),
-    ...effort,
+    thinks,
+    ...(thinks ? effort : {}),
   };
 }
 

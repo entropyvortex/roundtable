@@ -370,11 +370,11 @@ describe("providers", () => {
           thinks: true,
           effort: "max",
         },
-        // Does not think: the engine's limit for an answer.
+        // Does not think: the engine's limit for an answer, and no effort, so
+        // the estimate does not list it as reasoning outside its limit.
         "claude:claude-haiku-4-5-20251001": {
           outputLimit: ENGINE_MAX_OUTPUT_TOKENS,
           thinks: false,
-          effort: "max",
         },
         // The list said nothing about it: looked up as its caller would.
         "claude:claude-listed-by-id-only": {
