@@ -18,6 +18,7 @@ const {
   getResolvedModelsAsync,
   getModelCatalogAsync,
   findResolvedModel,
+  xaiDefaultEffort,
 } = await import("@/lib/providers");
 const { CLAUDE_THINKING_MAX_TOKENS, buildClaudeRequest } = await import("@/lib/anthropic-caller");
 const { ENGINE_MAX_OUTPUT_TOKENS } = await import("@/lib/limits");
@@ -331,7 +332,7 @@ describe("providers", () => {
     it("any other provider: its own limit or the engine's, no thinking, its effort", async () => {
       process.env.STRICT_MODELS = "true";
       process.env.AI_PROVIDERS = JSON.stringify([
-        { id: "grok", name: "Grok", baseUrl: "https://api.x.ai/v1", apiKey: "k", models: ["a"] },
+        { id: "plain", name: "Plain", baseUrl: "https://one.test/v1", apiKey: "k", models: ["a"] },
         {
           id: "big",
           name: "Big",
@@ -344,10 +345,197 @@ describe("providers", () => {
       ]);
       const { outputProfiles } = await getModelCatalogAsync();
       expect(outputProfiles).toEqual({
-        "grok:a": { outputLimit: ENGINE_MAX_OUTPUT_TOKENS, thinks: false },
+        "plain:a": { outputLimit: ENGINE_MAX_OUTPUT_TOKENS, thinks: false },
         "big:b": { outputLimit: 8000, thinks: false, effort: "high" },
       });
       expect(lookup.facts).not.toHaveBeenCalled();
+    });
+
+    describe("an xAI model: it reasons, and that is billed on top of its limit", () => {
+      const xai = (over: Record<string, unknown> = {}) => ({
+        id: "grok",
+        name: "Grok",
+        baseUrl: "https://api.x.ai/v1",
+        apiKey: "secret-grok-key",
+        models: ["grok-4.7"],
+        ...over,
+      });
+      /** An entry of xAI's model list: an effort is stated only for models that take one. */
+      const grok = (id: string, defaultEffort?: unknown) => ({
+        id,
+        object: "model",
+        ...(defaultEffort !== undefined
+          ? {
+              capabilities: {
+                reasoning_effort: ["low", "medium", "high", "xhigh"],
+                default_reasoning_effort: defaultEffort,
+              },
+            }
+          : {}),
+      });
+      const profilesOf = async (...providers: unknown[]) => {
+        process.env.AI_PROVIDERS = JSON.stringify(providers);
+        return (await getModelCatalogAsync()).outputProfiles;
+      };
+
+      it("reasons at the default its provider's list states, when the entry sets no effort", async () => {
+        global.fetch = listing(
+          grok("grok-4.7", "high"),
+          grok("grok-4.3", " Low "),
+          grok("grok-4.20-0309-reasoning"),
+        );
+        expect(await profilesOf(xai())).toEqual({
+          // No default stated for it: no effort, and the estimate takes its own default.
+          "grok:grok-4.20-0309-reasoning": {
+            outputLimit: ENGINE_MAX_OUTPUT_TOKENS,
+            thinks: false,
+            reasonsOutsideLimit: true,
+          },
+          "grok:grok-4.3": {
+            outputLimit: ENGINE_MAX_OUTPUT_TOKENS,
+            thinks: false,
+            reasonsOutsideLimit: true,
+            effort: "low",
+          },
+          "grok:grok-4.7": {
+            outputLimit: ENGINE_MAX_OUTPUT_TOKENS,
+            thinks: false,
+            reasonsOutsideLimit: true,
+            effort: "high",
+          },
+        });
+        expect(lookup.facts).not.toHaveBeenCalled();
+      });
+
+      it("the entry's effort is the one sent, so it wins over the list's default", async () => {
+        global.fetch = listing(grok("grok-4.7", "high"));
+        expect(await profilesOf(xai({ effort: "XHigh", maxOutputTokens: 3000 }))).toEqual({
+          "grok:grok-4.7": {
+            outputLimit: 3000,
+            thinks: false,
+            reasonsOutsideLimit: true,
+            effort: "xhigh",
+          },
+        });
+      });
+
+      it("in strict mode there is no list to read: it reasons, at an effort not known", async () => {
+        process.env.STRICT_MODELS = "true";
+        const fetchSpy = vi.fn();
+        global.fetch = fetchSpy;
+        expect(await profilesOf(xai())).toEqual({
+          "grok:grok-4.7": {
+            outputLimit: ENGINE_MAX_OUTPUT_TOKENS,
+            thinks: false,
+            reasonsOutsideLimit: true,
+          },
+        });
+        expect(fetchSpy).not.toHaveBeenCalled();
+      });
+
+      it("a model xAI names as non-reasoning is counted like any other provider's", async () => {
+        process.env.STRICT_MODELS = "true";
+        expect(
+          await profilesOf(
+            xai({
+              models: ["grok-4.20-0309-non-reasoning", "Grok-NON-Reasoning-x"],
+              effort: "low",
+            }),
+          ),
+        ).toEqual({
+          "grok:grok-4.20-0309-non-reasoning": {
+            outputLimit: ENGINE_MAX_OUTPUT_TOKENS,
+            thinks: false,
+            effort: "low",
+          },
+          "grok:Grok-NON-Reasoning-x": {
+            outputLimit: ENGINE_MAX_OUTPUT_TOKENS,
+            thinks: false,
+            effort: "low",
+          },
+        });
+      });
+
+      it("is recognised by its host: x.ai and its subdomains, in any case, and no look-alike", async () => {
+        process.env.STRICT_MODELS = "true";
+        const hosts: Array<[string, boolean]> = [
+          ["https://api.x.ai/v1", true],
+          ["https://API.X.AI/v1", true],
+          ["https://x.ai/v1", true],
+          ["https://eu-west-1.api.x.ai/v1", true],
+          ["https://api.x.ai.example.test/v1", false],
+          ["https://notx.ai/v1", false],
+          ["https://gateway.example.test/x.ai/v1", false],
+          ["https://openrouter.test/api/v1", false],
+          // Not a URL at all: no host to recognise.
+          ["api.x.ai/v1", false],
+          ["", false],
+        ];
+        for (const [baseUrl, reasons] of hosts) {
+          const profile = (await profilesOf(xai({ baseUrl })))["grok:grok-4.7"];
+          expect(profile.reasonsOutsideLimit === true, baseUrl).toBe(reasons);
+          expect(profile.thinks).toBe(false);
+        }
+      });
+
+      it("another provider's list is not read for a default effort, whatever it carries", async () => {
+        global.fetch = listing(grok("some-model", "xhigh"));
+        expect(
+          await profilesOf(xai({ id: "other", baseUrl: "https://example.test/v1", models: [] })),
+        ).toEqual({
+          "other:some-model": { outputLimit: ENGINE_MAX_OUTPUT_TOKENS, thinks: false },
+        });
+      });
+
+      it("one provider's default is not another's: the effort is kept by provider and model", async () => {
+        const byHost = vi.fn(async (url: string) => ({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              data: [grok("grok-4.7", url.includes("eu.x.ai") ? "low" : "high")],
+            }),
+        }));
+        global.fetch = byHost as unknown as typeof fetch;
+        const profiles = await profilesOf(
+          xai({ models: [] }),
+          xai({ id: "grok-eu", baseUrl: "https://eu.x.ai/v1", models: [] }),
+        );
+        expect(profiles["grok:grok-4.7"].effort).toBe("high");
+        expect(profiles["grok-eu:grok-4.7"].effort).toBe("low");
+      });
+
+      it("reads the default effort only when the list states one as text", () => {
+        expect(xaiDefaultEffort({ capabilities: { default_reasoning_effort: "High" } })).toBe(
+          "high",
+        );
+        const none: unknown[] = [
+          undefined,
+          null,
+          "high",
+          42,
+          [],
+          {},
+          { reasoning_effort: ["low", "high"] },
+          { default_reasoning_effort: "" },
+          { default_reasoning_effort: "   " },
+          { default_reasoning_effort: 3 },
+          { default_reasoning_effort: null },
+          { default_reasoning_effort: ["high"] },
+        ];
+        for (const capabilities of none) {
+          expect(xaiDefaultEffort({ capabilities }), JSON.stringify(capabilities)).toBeUndefined();
+        }
+        expect(xaiDefaultEffort({})).toBeUndefined();
+      });
+
+      it("sends the browser the profile and nothing else of the entry", async () => {
+        global.fetch = listing(grok("grok-4.7", "high"));
+        process.env.AI_PROVIDERS = JSON.stringify([xai({ effort: "xhigh" })]);
+        const sent = JSON.stringify(await getModelCatalogAsync());
+        expect(sent).not.toContain("secret-grok-key");
+        expect(sent).not.toContain("api.x.ai");
+        expect(sent).not.toContain("default_reasoning_effort");
+      });
     });
 
     it("a Claude model takes its facts from the provider's list, at no extra request", async () => {

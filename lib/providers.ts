@@ -133,6 +133,8 @@ interface ApiModel {
   object?: string;
   // Anthropic-specific fields
   display_name?: string;
+  // xAI: `{ reasoning_effort: [...], default_reasoning_effort }` on models that take an effort
+  capabilities?: unknown;
 }
 
 /** Detect if this is an Anthropic-style API based on the URL hostname. */
@@ -145,13 +147,47 @@ function isAnthropicApi(baseUrl: string): boolean {
   }
 }
 
-/** What a provider's own model list says about its Claude models, by `provider:model`. */
-type ListedFacts = Map<string, ClaudeModelFacts>;
+/**
+ * Detect xAI's API by hostname. Its models reason before they answer and the
+ * reasoning is billed as output on top of the output limit a call goes out
+ * with, which bounds only the answer. A Grok model behind a gateway on another
+ * host is not recognised and is treated like any other provider's.
+ */
+function isXaiApi(baseUrl: string): boolean {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host === "x.ai" || host.endsWith(".x.ai");
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The reasoning effort an xAI model runs at when a call names none, as its
+ * entry in xAI's model list states it (`capabilities.default_reasoning_effort`).
+ */
+export function xaiDefaultEffort(entry: { capabilities?: unknown }): string | undefined {
+  const caps = entry.capabilities;
+  if (!caps || typeof caps !== "object") return undefined;
+  const level = (caps as Record<string, unknown>).default_reasoning_effort;
+  return typeof level === "string" && level.trim() !== "" ? level.trim().toLowerCase() : undefined;
+}
+
+/**
+ * What the providers' own model lists say about their models, by
+ * `provider:model`: what a Claude model accepts, and the effort an xAI model
+ * reasons at by default.
+ */
+interface ListedFacts {
+  claude: Map<string, ClaudeModelFacts>;
+  xaiDefaultEffort: Map<string, string>;
+}
 
 /**
  * Fetch models from a provider's API.
  * Handles both OpenAI-compatible and Anthropic APIs. Anthropic's list says
- * what each model accepts; that is kept in `listed` when one is passed.
+ * what each model accepts and xAI's the effort each model reasons at by
+ * default; both are kept in `listed` when one is passed.
  */
 async function fetchModelsFromApi(
   baseUrl: string,
@@ -203,7 +239,13 @@ async function fetchModelsFromApi(
       if (isAnthropic && listed) {
         for (const m of models) {
           const facts = factsFromListing(m);
-          if (facts) listed.set(`${providerId}:${m.id}`, facts);
+          if (facts) listed.claude.set(`${providerId}:${m.id}`, facts);
+        }
+      }
+      if (listed && isXaiApi(base)) {
+        for (const m of models) {
+          const level = xaiDefaultEffort(m);
+          if (level) listed.xaiDefaultEffort.set(`${providerId}:${m.id}`, level);
         }
       }
       return models.map((m) => m.id as string).sort();
@@ -329,26 +371,40 @@ export function getResolvedModels(): ResolvedModel[] {
  * estimate. A Claude model's limit follows the rule its caller applies
  * (`claudeOutputLimit`): what the estimate prices is what is sent. Its facts
  * come from the provider's list when that carried them, else from the lookup
- * the caller makes before a first call. Any other provider's limit bounds the
- * visible answer; whether it also bounds reasoning is not known here, so its
- * effort is passed on for the estimate to name the model as not fully counted.
- * A Claude model's effort is passed on only when the model thinks: thinking is
- * the one way an effort changes its bill, and Anthropic bills nothing outside
- * the limit.
+ * the caller makes before a first call. A Claude model's effort is passed on
+ * only when the model thinks: thinking is the one way an effort changes its
+ * bill, and Anthropic bills nothing outside the limit.
+ *
+ * Any other provider's limit bounds the visible answer. An xAI model reasons
+ * first and is billed that reasoning on top of the limit, so its profile says
+ * so, with the effort it reasons at: the entry's, else the default xAI's list
+ * gives for the model, else none (the estimate then takes the usual default).
+ * A model xAI names as non-reasoning is left out. For every other provider
+ * whether the limit also bounds reasoning is not known here, so its effort is
+ * passed on for the estimate to name the model as not fully counted.
  */
 async function outputProfile(
   model: ResolvedModel,
-  listedFacts: ClaudeModelFacts | undefined,
+  listed: ListedFacts,
 ): Promise<ModelOutputProfile> {
+  const key = `${model.providerId}:${model.modelId}`;
   const effort = model.effort !== undefined ? { effort: model.effort } : {};
   if (model.api !== "anthropic") {
-    return {
+    const answer = {
       outputLimit: model.maxOutputTokens ?? ENGINE_MAX_OUTPUT_TOKENS,
       thinks: false,
-      ...effort,
     };
+    if (isXaiApi(model.baseUrl) && !/non-reasoning/i.test(model.modelId)) {
+      const level = model.effort ?? listed.xaiDefaultEffort.get(key);
+      return {
+        ...answer,
+        reasonsOutsideLimit: true,
+        ...(level !== undefined ? { effort: level } : {}),
+      };
+    }
+    return { ...answer, ...effort };
   }
-  const facts = listedFacts ?? (await claudeModelFacts(model).catch(() => null));
+  const facts = listed.claude.get(key) ?? (await claudeModelFacts(model).catch(() => null));
   const thinks = claudeThinks(facts);
   return {
     outputLimit: claudeOutputLimit(model, facts, ENGINE_MAX_OUTPUT_TOKENS),
@@ -359,10 +415,10 @@ async function outputProfile(
 
 /** Client-safe model list with each model's output profile (async) */
 export async function getModelCatalogAsync(): Promise<ModelCatalog> {
-  const listed: ListedFacts = new Map();
+  const listed: ListedFacts = { claude: new Map(), xaiDefaultEffort: new Map() };
   const resolved = await getResolvedModelsAsync(listed);
   const ids = resolved.map((m) => `${m.providerId}:${m.modelId}`);
-  const profiles = await Promise.all(resolved.map((m, i) => outputProfile(m, listed.get(ids[i]))));
+  const profiles = await Promise.all(resolved.map((m) => outputProfile(m, listed)));
   return {
     models: resolved.map((m, i) => ({
       id: ids[i],
