@@ -117,7 +117,9 @@ describe("HomePage — run", () => {
     const runs = listRuns();
     expect(runs).toHaveLength(1);
     expect(runs[0]).toMatchObject({ engine: "cvp", score: 80 });
-    expect(runs[0].snapshot.prompt).toBe(`  ${QUESTION}  `);
+    // The record holds the question as it was sent, not as the box spells it.
+    expect(runs[0].snapshot.prompt).toBe(QUESTION);
+    expect(useArenaStore.getState().prompt).toBe(`  ${QUESTION}  `);
     expect(tab(/^History 1 saved run$/)).toBeInTheDocument();
     expect(toast.error).not.toHaveBeenCalled();
   });

@@ -20,7 +20,7 @@ import { estimateRun, formatEstimate } from "@/lib/estimate";
 import { MAX_PROMPT_LENGTH, MAX_TURN_QUESTION_CHARS } from "@/lib/limits";
 import { followUpOffered, getFollowUpBlocker } from "@/lib/run-blocker";
 import { engineLabel } from "@/lib/score-label";
-import { useArenaStore } from "@/lib/store";
+import { runQuestionOf, useArenaStore } from "@/lib/store";
 import {
   handOverSource,
   threadAfter,
@@ -74,7 +74,7 @@ export default function FollowUp({ onFollowUp }: FollowUpProps) {
   const sweepActive = useArenaStore((s) => s.sweepActive);
   // The run on screen: the parts its hand-over is made from, as `getSnapshot`
   // records them (which is what `beginFollowUp` sends).
-  const prompt = useArenaStore((s) => s.prompt);
+  const prompt = useArenaStore(runQuestionOf);
   const rounds = useArenaStore((s) => s.rounds);
   const judge = useArenaStore((s) => s.judge);
   const thread = useArenaStore((s) => s.thread);

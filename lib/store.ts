@@ -72,6 +72,14 @@ function snapshotRunOptions(snapshot: SessionSnapshot): ConsensusOptions {
   return { ...DEFAULT_OPTIONS, ...snapshot.options, engine };
 }
 
+/**
+ * The question of the run in the store: the one it was asked, or Setup's box
+ * while nothing has run or loaded.
+ */
+export function runQuestionOf(s: Pick<ArenaState, "runPrompt" | "prompt">): string {
+  return s.runPrompt ?? s.prompt;
+}
+
 const freshUsageState = () => ({
   tokenTotal: { ...ZERO_USAGE } as TokenUsage,
   usageByParticipant: {} as Record<string, TokenUsage>,
@@ -111,6 +119,7 @@ export const useArenaStore = create<ArenaState>((set, get) => ({
   sweepResults: [],
 
   runOptions: null,
+  runPrompt: null,
   thread: [],
   runError: null,
 
@@ -278,13 +287,14 @@ export const useArenaStore = create<ArenaState>((set, get) => ({
 
   // ── Lifecycle ──────────────────────────────────────────────
 
-  startConsensus: (engine) => {
+  startConsensus: (engine, question) => {
     const controller = new AbortController();
-    const options = get().options;
+    const { options, prompt } = get();
     set({
       // What the request carries. Setup may change while the run streams
       // and a sweep sends another engine, so the run keeps its own copy.
       runOptions: optionsForEngine(options, engine ?? options.engine),
+      runPrompt: (question ?? prompt).trim(),
       runError: null,
       isRunning: true,
       currentRound: 0,
@@ -554,6 +564,7 @@ export const useArenaStore = create<ArenaState>((set, get) => ({
         runStartedAt: null,
         runEndedAt: null,
         runOptions: null,
+        runPrompt: null,
         thread: [],
         runError: null,
         compare: null,
@@ -584,6 +595,7 @@ export const useArenaStore = create<ArenaState>((set, get) => ({
       // Opening a Compare engines row keeps the user's Setup configuration.
       ...(opts?.keepOptions ? {} : { options: snapshot.options }),
       runOptions: snapshotRunOptions(snapshot),
+      runPrompt: snapshot.prompt ?? "",
       // From a permalink or storage, so trimmed like a request's.
       thread: sanitizeThread(snapshot.thread),
       runError: null,
@@ -620,11 +632,11 @@ export const useArenaStore = create<ArenaState>((set, get) => ({
 
   getSnapshot: (): SessionSnapshot => {
     const s = get();
-    // The run's own options, not whatever Setup holds now.
+    // The run's own options and question, not whatever Setup holds now.
     const options = s.runOptions ?? optionsForEngine(s.options, s.options.engine);
     return {
       v: 1,
-      prompt: s.prompt,
+      prompt: runQuestionOf(s),
       engine: options.engine,
       options,
       participants: s.participants,

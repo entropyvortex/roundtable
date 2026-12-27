@@ -566,6 +566,14 @@ export interface ArenaState {
    */
   runOptions: ConsensusOptions | null;
   /**
+   * The question the run in the store was asked: what `startConsensus` sent,
+   * or the loaded snapshot's. `prompt` is Setup's box, which can be edited
+   * after the run; the header, exports, permalinks, a follow-up's hand-over
+   * and Re-run all read this one. Null until a run starts or loads, and
+   * after `reset`.
+   */
+  runPrompt: string | null;
+  /**
    * The earlier turns of the conversation the run in the store belongs to,
    * as its panel was (or will be) given them; empty for a first question.
    * Re-run sends it again, a follow-up extends it, a run started from Setup
@@ -605,8 +613,11 @@ export interface ArenaState {
   setOption: <K extends keyof ConsensusOptions>(key: K, value: ConsensusOptions[K]) => void;
 
   // Actions — lifecycle
-  /** Start a run of `engine` (default: `options.engine`); records `runOptions`. */
-  startConsensus: (engine?: EngineType) => AbortController;
+  /**
+   * Start a run of `engine` (default: `options.engine`) asking `question`
+   * (default: Setup's box); records `runOptions` and `runPrompt`.
+   */
+  startConsensus: (engine?: EngineType, question?: string) => AbortController;
   cancelConsensus: () => void;
   appendToken: (participantId: string, round: number, token: string) => void;
   completeParticipantRound: (

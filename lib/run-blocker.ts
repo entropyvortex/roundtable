@@ -50,8 +50,9 @@ export interface FollowUpReadinessInput extends Omit<RunReadinessInput, "prompt"
   /** The final score of the run on screen; null when it did not finish. */
   finalScore: number | null;
   /**
-   * The question of the run on screen. Setup's box holds it, so it can be
-   * emptied after the run; a turn without a question cannot be handed over.
+   * The question the run on screen was asked (the store's `runPrompt`, not
+   * Setup's box). A turn without one cannot be handed over; only a saved run
+   * that was stored without its question has none.
    */
   runQuestion: string;
   sharedView: boolean;
@@ -80,7 +81,8 @@ export function getFollowUpBlocker(s: FollowUpReadinessInput, question: string):
   if (s.sweepActive) return "Open one engine's run to follow it up";
   if (s.finalScore === null) return "Only a finished run can be followed up";
   if (s.options.engine === "compare-attempts") return "Compare attempts has no follow-up";
-  if (!s.runQuestion.trim()) return "This run has no question to hand over: restore it in Setup";
+  if (!s.runQuestion.trim())
+    return "This run was saved without its question, so it cannot be followed up";
   if (!question.trim()) return "Write a follow-up question";
   return getRunBlocker({ ...s, prompt: question });
 }

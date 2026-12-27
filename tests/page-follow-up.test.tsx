@@ -8,7 +8,7 @@ import { toast } from "sonner";
 import HomePage from "@/app/page";
 import { useArenaStore, DEFAULT_OPTIONS } from "@/lib/store";
 import { clearHistory, listRuns } from "@/lib/history";
-import { encodeSnapshotToHash } from "@/lib/session";
+import { encodeSnapshotToHash, snapshotToMarkdown } from "@/lib/session";
 import { digestOf } from "@/lib/thread";
 import type { ConsensusRequest, SessionSnapshot } from "@/lib/types";
 import { saveCompletedRun } from "@/components/history/useHistory";
@@ -312,20 +312,102 @@ describe("HomePage — follow-up turns", () => {
     expect(listRuns()[0].snapshot.thread).toEqual(threadOf(server.requests[1]));
   });
 
-  it("refuses a follow-up once Setup's question box was emptied: the turn could not be handed over", async () => {
+  /** Leave the finished run, put `text` in Setup's question box and come back to the run. */
+  function editSetupQuestion(text: string) {
+    fireEvent.click(screen.getByRole("button", { name: "New run" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Question" }), {
+      target: { value: text },
+    });
+    fireEvent.click(tab(/^Run/));
+  }
+
+  it("keeps the question the run was asked when Setup's box is edited afterwards", async () => {
+    const EDITED = "Something else entirely, typed after the run";
     await renderPage();
     await firstRun();
+    editSetupQuestion(EDITED);
+
+    // The run on screen still shows, shares and exports its own question.
+    const header = screen.getByRole("heading", { level: 1 });
+    expect(header).toHaveTextContent(QUESTION);
+    expect(header).not.toHaveTextContent(EDITED);
+    expect(store().getSnapshot().prompt).toBe(QUESTION);
+    expect(snapshotToMarkdown(store().getSnapshot())).toContain(`**Prompt**: ${QUESTION}`);
+    expect(snapshotToMarkdown(store().getSnapshot())).not.toContain(EDITED);
+
+    // The follow-up records that question as turn 1, not the edit.
+    await followUp(FOLLOW_UP);
+    expect(threadOf(server.requests[1])).toEqual([
+      { turn: 1, question: QUESTION, digest: digestOf(listRuns()[1].snapshot) },
+    ]);
+    expect(JSON.stringify(server.requests[1])).not.toContain(EDITED);
+    expect(trail()).toHaveTextContent(QUESTION);
+    expect(trail()).not.toHaveTextContent(EDITED);
+  });
+
+  it("an emptied Setup box does not stand in the way: the turn is handed over whole", async () => {
+    await renderPage();
+    await firstRun();
+    editSetupQuestion("");
+
+    fireEvent.change(box(), { target: { value: FOLLOW_UP } });
+    expect(screen.getByRole("button", { name: "Ask" })).toBeEnabled();
+    fireEvent.keyDown(box(), { key: "Enter", ctrlKey: true });
+    await waitFor(() => expect(server.requests).toHaveLength(2));
+    expect(server.requests[1].prompt).toBe(FOLLOW_UP);
+    expect(threadOf(server.requests[1])).toMatchObject([{ turn: 1, question: QUESTION }]);
+  });
+
+  it("Re-run repeats the question the run was asked and leaves Setup's draft alone", async () => {
+    const DRAFT = "A draft for the next conversation";
+    await renderPage();
+    await firstRun();
+    await followUp(FOLLOW_UP);
+    editSetupQuestion(DRAFT);
+
+    fireEvent.click(screen.getByRole("button", { name: "Re-run" }));
+    await waitFor(() => expect(server.requests).toHaveLength(3));
+    // The same turn: the same question under the same hand-over.
+    expect(server.requests[2]).toEqual(server.requests[1]);
+    expect(server.requests[2].prompt).toBe(FOLLOW_UP);
+    expect(store().prompt).toBe(DRAFT);
+    await waitFor(() => expect(store().finalScore).toBe(60));
+    expect(listRuns()[0].snapshot.prompt).toBe(FOLLOW_UP);
+
+    // Run in Setup asks the draft, as a new conversation.
     fireEvent.click(screen.getByRole("button", { name: "New run" }));
-    fireEvent.change(screen.getByRole("textbox", { name: "Question" }), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Run" }));
+    await waitFor(() => expect(server.requests).toHaveLength(4));
+    expect(server.requests[3].prompt).toBe(DRAFT);
+    expect("thread" in server.requests[3]).toBe(false);
+  });
+
+  it("Re-run works with Setup's box emptied: it is the run's question that is checked", async () => {
+    await renderPage();
+    await firstRun();
+    editSetupQuestion("");
+
+    fireEvent.click(screen.getByRole("button", { name: "Re-run" }));
+    await waitFor(() => expect(server.requests).toHaveLength(2));
+    expect(server.requests[1]).toEqual(server.requests[0]);
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(store().prompt).toBe("");
+  });
+
+  it("refuses to follow up a saved run that has no question of its own", async () => {
+    await renderPage();
+    saveCompletedRun({ ...FIXTURE_SNAPSHOT, prompt: "" });
+    store().loadSnapshot({ ...FIXTURE_SNAPSHOT, prompt: "" }, { sharedView: false });
+    store().setPrompt("Typed into Setup afterwards");
     fireEvent.click(tab(/^Run/));
 
     fireEvent.change(box(), { target: { value: FOLLOW_UP } });
     expect(screen.getByRole("button", { name: "Ask" })).toBeDisabled();
     expect(
-      screen.getByText("This run has no question to hand over: restore it in Setup"),
+      screen.getByText("This run was saved without its question, so it cannot be followed up"),
     ).toBeInTheDocument();
     fireEvent.keyDown(box(), { key: "Enter", ctrlKey: true });
-    expect(server.requests).toHaveLength(1);
+    expect(server.requests).toHaveLength(0);
   });
 
   it("refuses a follow-up the panel cannot run, and leaves the run on screen alone", async () => {

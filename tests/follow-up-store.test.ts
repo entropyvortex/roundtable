@@ -148,6 +148,74 @@ describe("store: follow-up turns", () => {
   });
 });
 
+describe("store: the question a run was asked", () => {
+  beforeEach(resetStore);
+
+  it("startConsensus records the question sent; Setup's box can change without changing it", () => {
+    expect(store().runPrompt).toBeNull();
+    store().setPrompt("  Rewrite or patch?  ");
+    store().startConsensus();
+    expect(store().runPrompt).toBe("Rewrite or patch?");
+
+    // Edited while the run streams, and again after it ends.
+    store().setPrompt("Something else entirely");
+    store().completeConsensus(70, "done", 1);
+    store().setPrompt("");
+    expect(store().runPrompt).toBe("Rewrite or patch?");
+    expect(store().getSnapshot().prompt).toBe("Rewrite or patch?");
+    expect(store().prompt).toBe("");
+  });
+
+  it("startConsensus takes a question of its own, which leaves Setup's box alone", () => {
+    store().setPrompt("A draft in Setup");
+    store().startConsensus("blind-jury", "  The question of the run on screen  ");
+    expect(store().runPrompt).toBe("The question of the run on screen");
+    expect(store().prompt).toBe("A draft in Setup");
+    expect(store().getSnapshot().prompt).toBe("The question of the run on screen");
+  });
+
+  it("outlives the run (complete, cancel, fail); reset clears it", () => {
+    store().setPrompt("Q one");
+    store().startConsensus();
+    store().cancelConsensus();
+    expect(store().runPrompt).toBe("Q one");
+    store().startConsensus();
+    store().failConsensus("boom");
+    expect(store().runPrompt).toBe("Q one");
+    store().reset();
+    expect(store().runPrompt).toBeNull();
+  });
+
+  it("getSnapshot falls back to Setup's box before anything has run", () => {
+    store().setPrompt("Not asked yet");
+    expect(store().getSnapshot().prompt).toBe("Not asked yet");
+  });
+
+  it("loadSnapshot takes the snapshot's question", () => {
+    store().setPrompt("A draft in Setup");
+    store().loadSnapshot(FIXTURE_SNAPSHOT, { sharedView: false });
+    expect(store().runPrompt).toBe(FIXTURE_SNAPSHOT.prompt);
+    store().setPrompt("Edited after opening the run");
+    expect(store().getSnapshot().prompt).toBe(FIXTURE_SNAPSHOT.prompt);
+  });
+
+  it("a follow-up hands over the question the run was asked, not the edited box", () => {
+    store().loadSnapshot(FIXTURE_SNAPSHOT, { sharedView: false });
+    store().setPrompt("Edited after the run");
+    store().beginFollowUp("And if the team doubles?");
+    expect(store().thread).toEqual([
+      { turn: 1, question: FIXTURE_SNAPSHOT.prompt, digest: digestOf(FIXTURE_SNAPSHOT) },
+    ]);
+
+    // Emptied: the turn is still handed over whole.
+    store().loadSnapshot(FIXTURE_SNAPSHOT, { sharedView: false });
+    store().setPrompt("");
+    store().beginFollowUp("And if the team doubles?");
+    expect(store().thread).toEqual(threadAfter(FIXTURE_SNAPSHOT));
+    expect(store().thread[0].question).toBe(FIXTURE_SNAPSHOT.prompt);
+  });
+});
+
 describe("getFollowUpBlocker", () => {
   const ready: FollowUpReadinessInput = {
     participants: FIXTURE_SNAPSHOT.participants,
@@ -195,9 +263,9 @@ describe("getFollowUpBlocker", () => {
     ).toBe("Compare attempts has no follow-up");
   });
 
-  it("refuses when the run on screen lost its question, which would drop the turn", () => {
+  it("refuses a saved run that has no question of its own, which would drop the turn", () => {
     expect(getFollowUpBlocker({ ...ready, runQuestion: "  " }, "And then?")).toBe(
-      "This run has no question to hand over: restore it in Setup",
+      "This run was saved without its question, so it cannot be followed up",
     );
   });
 

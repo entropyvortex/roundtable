@@ -6,7 +6,7 @@
 
 import { useState } from "react";
 import { CornerDownRight, Loader2, Plus, RotateCcw, Square } from "lucide-react";
-import { useArenaStore } from "@/lib/store";
+import { runQuestionOf, useArenaStore } from "@/lib/store";
 import type { EngineType, SessionSnapshot } from "@/lib/types";
 import { effectiveRounds } from "@/lib/engine-rules";
 import { engineLabel } from "@/lib/score-label";
@@ -122,7 +122,8 @@ export function describeRunStatus(s: RunStatusInput): RunStatus {
 const LONG_QUESTION = 160;
 
 export default function RunHeader({ onCancel, onNewRun, onRerun }: RunHeaderProps) {
-  const prompt = useArenaStore((s) => s.prompt);
+  // The question the run was asked; Setup's box may have changed since.
+  const prompt = useArenaStore(runQuestionOf);
   const participants = useArenaStore((s) => s.participants);
   // The shown run's options; Setup's only before anything has run.
   const options = useArenaStore((s) => s.runOptions ?? s.options);
