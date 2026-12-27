@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
+  callSettings,
   getResolvedModels,
   getResolvedModelsAsync,
   getModelInfoListAsync,
@@ -318,6 +319,83 @@ describe("providers", () => {
       ]);
       const model = findResolvedModel("test:org:model:v2");
       expect(model?.modelId).toBe("org:model:v2");
+    });
+  });
+
+  describe("how a provider's models are called", () => {
+    const entry = (over: Record<string, unknown> = {}) => ({
+      id: "claude",
+      name: "Claude",
+      baseUrl: "https://api.anthropic.com/v1",
+      apiKey: "key",
+      models: ["claude-opus-5-6"],
+      ...over,
+    });
+
+    it("reaches a provider on anthropic.com through Anthropic's API, and no other", () => {
+      expect(callSettings(entry())).toEqual({ api: "anthropic" });
+      expect(callSettings(entry({ baseUrl: "https://api.x.ai/v1" }))).toEqual({});
+      // A lookalike host is an OpenAI-compatible provider like any other.
+      expect(callSettings(entry({ baseUrl: "https://anthropic.com.example.org/v1" }))).toEqual({});
+    });
+
+    it("keeps a usable effort and output limit", () => {
+      expect(callSettings(entry({ effort: " XHigh ", maxOutputTokens: 32000 }))).toEqual({
+        api: "anthropic",
+        effort: "xhigh",
+        maxOutputTokens: 32000,
+      });
+    });
+
+    it("reports and leaves out a setting it cannot use", () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      for (const bad of [{ effort: 3 }, { effort: "  " }, { effort: true }]) {
+        expect(callSettings(entry(bad))).toEqual({ api: "anthropic" });
+      }
+      for (const bad of [0, -5, 1.5, "8000", Number.NaN]) {
+        expect(callSettings(entry({ maxOutputTokens: bad }))).toEqual({ api: "anthropic" });
+      }
+      expect(warn).toHaveBeenCalledTimes(8);
+      expect(warn.mock.calls[0][0]).toContain('Provider claude: "effort"');
+      expect(warn.mock.calls[3][0]).toContain('Provider claude: "maxOutputTokens"');
+      // Absent or null is not a mistake.
+      warn.mockClear();
+      expect(callSettings(entry({ effort: null, maxOutputTokens: null }))).toEqual({
+        api: "anthropic",
+      });
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it("carries the settings on every resolved model, listed or discovered", async () => {
+      process.env.STRICT_MODELS = "true";
+      process.env.AI_PROVIDERS = JSON.stringify([
+        entry({ effort: "max", maxOutputTokens: 64000 }),
+        { id: "grok", name: "Grok", baseUrl: "https://api.x.ai/v1", apiKey: "k", effort: "high" },
+      ]);
+      const claude = { api: "anthropic", effort: "max", maxOutputTokens: 64000 };
+      expect(getResolvedModels()[0]).toMatchObject(claude);
+      expect((await getResolvedModelsAsync())[0]).toMatchObject(claude);
+      expect(findResolvedModel("claude:claude-opus-5-6")).toMatchObject(claude);
+      // A model the entry does not list is resolved from the entry all the same.
+      expect(findResolvedModel("claude:claude-fable-5-2")).toMatchObject(claude);
+      const grok = findResolvedModel("grok:grok-4.7");
+      expect(grok).toMatchObject({ effort: "high" });
+      expect(grok).not.toHaveProperty("api");
+      expect(grok).not.toHaveProperty("maxOutputTokens");
+    });
+
+    it("keeps the settings out of what the browser is sent", async () => {
+      process.env.STRICT_MODELS = "true";
+      process.env.AI_PROVIDERS = JSON.stringify([entry({ effort: "max", maxOutputTokens: 64000 })]);
+      expect(await getModelInfoListAsync()).toEqual([
+        {
+          id: "claude:claude-opus-5-6",
+          providerId: "claude",
+          providerName: "Claude",
+          modelId: "claude-opus-5-6",
+          preferred: true,
+        },
+      ]);
     });
   });
 });

@@ -15,6 +15,7 @@ import {
   jsonError,
   judgeModelError,
   rebuildParticipants,
+  startSseHeartbeat,
 } from "@/lib/route-guards";
 
 export const dynamic = "force-dynamic";
@@ -155,6 +156,14 @@ export async function POST(request: Request) {
         }
       };
 
+      const stopHeartbeat = startSseHeartbeat((chunk) => {
+        try {
+          controller.enqueue(encoder.encode(chunk));
+        } catch {
+          // stream closed by client
+        }
+      });
+
       try {
         await runConsensus(
           body.prompt as string,
@@ -168,6 +177,7 @@ export async function POST(request: Request) {
         const message = err instanceof Error ? err.message : "Internal error";
         emit({ type: "error", message });
       } finally {
+        stopHeartbeat();
         try {
           controller.close();
         } catch {

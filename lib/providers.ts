@@ -9,7 +9,7 @@
 //                          with listed models marked as "preferred"
 //                          and sorted to the top. Filters to chat models.
 
-import type { ProviderConfig, ResolvedModel, ModelInfo } from "./types";
+import type { ProviderCallSettings, ProviderConfig, ResolvedModel, ModelInfo } from "./types";
 
 const isStrictMode = () => process.env.STRICT_MODELS?.toLowerCase() === "true";
 
@@ -42,6 +42,45 @@ function resolveApiKey(keyRef: string): string {
     return value;
   }
   return keyRef;
+}
+
+/**
+ * How a provider's models are called. Its API follows from the base URL: a
+ * provider on anthropic.com is reached through the Messages API, every other
+ * through its OpenAI-compatible endpoint. The entry's optional settings are
+ * kept only when they are usable: `effort` a non-empty string (which levels a
+ * provider takes is its caller's business), `maxOutputTokens` a positive
+ * whole number. Anything else is reported and left out, so the call runs on
+ * the defaults and not on a value nobody chose.
+ */
+export function callSettings(provider: ProviderConfig): ProviderCallSettings {
+  const settings: ProviderCallSettings = {};
+  if (isAnthropicApi(provider.baseUrl)) settings.api = "anthropic";
+  const { effort, maxOutputTokens } = provider as {
+    effort?: unknown;
+    maxOutputTokens?: unknown;
+  };
+  if (effort !== undefined && effort !== null) {
+    if (typeof effort === "string" && effort.trim() !== "") {
+      settings.effort = effort.trim().toLowerCase();
+    } else {
+      console.warn(`Provider ${provider.id}: "effort" must be a non-empty string; ignored`);
+    }
+  }
+  if (maxOutputTokens !== undefined && maxOutputTokens !== null) {
+    if (
+      typeof maxOutputTokens === "number" &&
+      Number.isInteger(maxOutputTokens) &&
+      maxOutputTokens > 0
+    ) {
+      settings.maxOutputTokens = maxOutputTokens;
+    } else {
+      console.warn(
+        `Provider ${provider.id}: "maxOutputTokens" must be a positive whole number; ignored`,
+      );
+    }
+  }
+  return settings;
 }
 
 // ── API Model Fetching ─────────────────────────────────────
@@ -176,6 +215,7 @@ export async function getResolvedModelsAsync(): Promise<
     if (!apiKey) continue;
 
     const preferredIds = new Set(provider.models ?? []);
+    const settings = callSettings(provider);
 
     if (strict) {
       // Strict: only the listed models
@@ -186,6 +226,7 @@ export async function getResolvedModelsAsync(): Promise<
           modelId,
           baseUrl: provider.baseUrl,
           apiKey,
+          ...settings,
           preferred: true,
         });
       }
@@ -205,6 +246,7 @@ export async function getResolvedModelsAsync(): Promise<
           modelId,
           baseUrl: provider.baseUrl,
           apiKey,
+          ...settings,
           preferred: true,
         });
       }
@@ -219,6 +261,7 @@ export async function getResolvedModelsAsync(): Promise<
           modelId,
           baseUrl: provider.baseUrl,
           apiKey,
+          ...settings,
           preferred: false,
         });
       }
@@ -242,6 +285,7 @@ export function getResolvedModels(): ResolvedModel[] {
     const apiKey = resolveApiKey(provider.apiKey);
     if (!apiKey) continue;
 
+    const settings = callSettings(provider);
     for (const modelId of provider.models ?? []) {
       models.push({
         providerId: provider.id,
@@ -249,6 +293,7 @@ export function getResolvedModels(): ResolvedModel[] {
         modelId,
         baseUrl: provider.baseUrl,
         apiKey,
+        ...settings,
       });
     }
   }
@@ -293,5 +338,6 @@ export function findResolvedModel(compositeId: string): ResolvedModel | undefine
     modelId,
     baseUrl: provider.baseUrl,
     apiKey,
+    ...callSettings(provider),
   };
 }

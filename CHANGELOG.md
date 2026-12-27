@@ -29,6 +29,9 @@ All notable changes to RoundTable are recorded here. The format follows [Keep a 
 - **Cost cap.** A new `costCapUSD` option (in the Protocol section's Advanced options) hard-aborts a run when the running estimated cost crosses the threshold. Server-clamped to ≤ $50. The engine throws `CostCapExceededError` which the SSE pipeline surfaces as an `error` event with the exact dollar figure.
 - **Markdown export now includes the claim digest.** Each contradiction renders as a sub-section with stance, participants, and verbatim quote per side.
 - **`SessionSnapshot.claims`** field on the snapshot type (optional for backwards compat with older permalinks). Loading a permalink rehydrates the claim digest into the brief.
+- **Claude is called through Anthropic's Messages API** (`lib/anthropic-caller.ts`, new dependency `@anthropic-ai/sdk`). A provider whose base URL is on `anthropic.com` no longer goes through the OpenAI-compatible endpoint. For each model the Models API is asked once what the model accepts, and only that is sent: adaptive thinking where it is supported, an output limit with room for thinking (64,000 by default, never above the model's own), and no `temperature`. A refusal is that seat's error; refusal fallbacks to another model are not used.
+- **`effort` and `maxOutputTokens` on a provider entry** in `AI_PROVIDERS`, applied to every call to that provider's models. `effort` goes to Claude as `output_config.effort` and to an OpenAI-compatible provider as `reasoning_effort`; a level the model or the path does not take is an error on that seat that names the levels it does take. Neither field is sent to the browser.
+- **Keep-alive on the event streams.** Both API routes send an SSE comment every 15 seconds, so a proxy does not close a run as idle while a model thinks.
 
 ### Changed
 
@@ -60,6 +63,10 @@ All notable changes to RoundTable are recorded here. The format follows [Keep a 
 
 ### Fixed
 
+- **No current Claude model could take a seat.** Every call carried `temperature`, which those models reject with HTTP 400. Calls to Claude no longer carry one (see Added).
+- **A Claude model that thinks spent its 1,500-token output limit on thinking** and was cut off before or during the answer. It now gets a limit that holds both.
+- **The cost meter priced several current models at $0 or at an older model's price**, so the cost cap did not hold for them. `lib/pricing.ts` gains entries for the current Claude and Grok models; a longer key now wins over the older family key that used to price them (`claude-haiku`, `claude-opus-4`, `grok-4`).
+- **Reasoning tokens that a provider reports outside its completion tokens were not counted**, although they are billed as output (xAI). The meter now takes the provider's own total, so such a call is no longer under-priced.
 - **Red team: the attacker was shown its own position, and earlier attacks, as "positions" to attack.** It now reads only the other seats' own statements, and a list of the attacks already filed so it does not repeat them.
 - **Red team: defenders and the final round got every earlier answer under a bare participant id**, with no round and no role, and no seat was told which id was its own, so a seat could not tell its own position from an earlier attack. Every block now names its author, round and role, and each seat is told which participant it is.
 - **Red team: the verbatim quote was demanded but never read.** Nothing parsed or checked it, the attacker made one primary attack per round (plus a list of "secondary weaknesses"), so most seats never had a claim tested, the judge saw only the final round, and no outcome was recorded anywhere. See the attack ledger above.

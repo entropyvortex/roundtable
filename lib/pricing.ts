@@ -6,9 +6,14 @@
 // the UI. Unknown models fall back to zero — the meter simply
 // reports what it can price.
 //
-// To add a model, append an entry below. Fuzzy matching picks
-// the longest prefix match, so `claude-sonnet-4` covers every
-// dated revision of that family.
+// To add a model, append an entry below. Matching picks the longest
+// key the model id contains, so `claude-sonnet-4` covers every dated
+// revision of that family. It also means a short key prices every
+// later model whose id starts the same way: when a new model costs
+// something else, give it its own, longer key.
+//
+// Tiered prices (a higher rate past a prompt size) and cache discounts
+// are not modelled; the first tier's list price is used.
 
 import type { TokenUsage } from "./types";
 
@@ -36,14 +41,32 @@ export const PRICING_TABLE: Record<string, ModelPricing> = {
 
   // Anthropic
   "claude-haiku": { input: 0.8, output: 4 },
+  "claude-haiku-4-5": { input: 1, output: 5 },
+  "claude-haiku-5-5": { input: 0.1, output: 0.5 },
   "claude-sonnet-3-5": { input: 3, output: 15 },
   "claude-sonnet-4": { input: 3, output: 15 },
+  "claude-sonnet-5": { input: 2, output: 10 },
   "claude-opus-4": { input: 15, output: 75 },
+  "claude-opus-4-6": { input: 5, output: 25 },
+  "claude-opus-4-7": { input: 5, output: 25 },
+  "claude-opus-4-8": { input: 5, output: 25 },
+  "claude-opus-5": { input: 5, output: 25 },
+  "claude-opus-5-5": { input: 4, output: 20 },
+  "claude-opus-5-6": { input: 4, output: 20 },
+  "claude-fable-5": { input: 10, output: 50 },
+  "claude-fable-5-2": { input: 8, output: 40 },
+  "claude-mythos-5": { input: 10, output: 50 },
+  "claude-mythos-5-2": { input: 8, output: 40 },
 
   // xAI
   "grok-3-mini": { input: 0.3, output: 0.5 },
   "grok-3": { input: 3, output: 15 },
   "grok-4": { input: 5, output: 15 },
+  "grok-4.20": { input: 1.25, output: 2.5 },
+  "grok-4.3": { input: 1.25, output: 2.5 },
+  "grok-4.5": { input: 2, output: 6 },
+  "grok-4.6": { input: 2, output: 6 },
+  "grok-4.7": { input: 2, output: 6 },
 
   // Google
   "gemini-1.5-flash": { input: 0.075, output: 0.3 },
