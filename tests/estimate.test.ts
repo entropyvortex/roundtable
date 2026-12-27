@@ -3,6 +3,7 @@ import {
   estimateRun,
   formatEstimate,
   ESTIMATE_ASSUMPTIONS,
+  REASONING_OUTSIDE_LIMIT_BY_EFFORT,
   THINKING_BY_EFFORT,
   type EstimateOptions,
   type OutputProfiles,
@@ -282,9 +283,11 @@ describe("estimateRun — what a call is billed, by model", () => {
       {
         modelId: "claude-fable-5-2",
         thinks: true,
+        reasonsOutsideLimit: false,
         effort: "max",
         typicalOutputTokens: typical,
         outputLimit: LIMIT,
+        highOutputTokens: LIMIT,
       },
     ]);
   });
@@ -330,6 +333,18 @@ describe("estimateRun — what a call is billed, by model", () => {
     expect(est.estCostUSD.high).toBeCloseTo(fableCost(350, 2_000), 10);
   });
 
+  it("lists a thinking model whose limit is the engine's own: its typical bill is not the default", () => {
+    const est = estimateRun([fable], jury, 0, {
+      "fable:claude-fable-5-2": { outputLimit: A.maxOutputTokens, thinks: true, effort: "max" },
+    });
+    expect(est.modelOutputs).toHaveLength(1);
+    expect(est.modelOutputs[0]).toMatchObject({
+      thinks: true,
+      typicalOutputTokens: A.maxOutputTokens,
+      highOutputTokens: A.maxOutputTokens,
+    });
+  });
+
   it("takes a provider's own output limit for a model that does not think", () => {
     const est = estimateRun([cheap], jury, 0, {
       "openai:gpt-4o-mini": { outputLimit: 4_000, thinks: false },
@@ -340,8 +355,10 @@ describe("estimateRun — what a call is billed, by model", () => {
       {
         modelId: "gpt-4o-mini",
         thinks: false,
+        reasonsOutsideLimit: false,
         typicalOutputTokens: A.typicalOutputTokens,
         outputLimit: 4_000,
+        highOutputTokens: 4_000,
       },
     ]);
     expect(est.uncountedReasoningModels).toEqual([]);
@@ -358,6 +375,237 @@ describe("estimateRun — what a call is billed, by model", () => {
       miniCost(350, A.maxOutputTokens) + fableCost(350, LIMIT),
       10,
     );
+  });
+
+  describe("a model that reasons outside its limit (xAI)", () => {
+    const grok = seat("grok", "grok-4.7"); // $2 in / $6 out per 1M
+    const grokCost = (input: number, output: number) => (input * 2 + output * 6) / 1_000_000;
+    const R = REASONING_OUTSIDE_LIMIT_BY_EFFORT;
+    const reasons = (effort?: string, outputLimit: number = A.maxOutputTokens): OutputProfiles => ({
+      "grok:grok-4.7": {
+        outputLimit,
+        thinks: false,
+        reasonsOutsideLimit: true,
+        ...(effort ? { effort } : {}),
+      },
+    });
+
+    it("bills the reasoning on top of the answer, and on top of the limit", () => {
+      const est = estimateRun([grok, cheap], jury, 400, reasons("xhigh"));
+      expect(est.estCostUSD.low).toBeCloseTo(
+        grokCost(450, A.typicalOutputTokens + R.xhigh.tokens) +
+          miniCost(450, A.typicalOutputTokens),
+        10,
+      );
+      // The limit bounds the answer only: the most reasoning seen on one call is added to it.
+      expect(est.estCostUSD.high).toBeCloseTo(
+        grokCost(450, A.maxOutputTokens + R.xhigh.most) + miniCost(450, A.maxOutputTokens),
+        10,
+      );
+      expect(est.modelOutputs).toEqual([
+        {
+          modelId: "grok-4.7",
+          thinks: false,
+          reasonsOutsideLimit: true,
+          effort: "xhigh",
+          typicalOutputTokens: A.typicalOutputTokens + R.xhigh.tokens,
+          outputLimit: A.maxOutputTokens,
+          highOutputTokens: A.maxOutputTokens + R.xhigh.most,
+        },
+      ]);
+      // Counted, so it is not among the models whose reasoning is left out.
+      expect(est.uncountedReasoningModels).toEqual([]);
+    });
+
+    it("is listed at the engine's own limit too: its bill is not the default one", () => {
+      const est = estimateRun([grok], jury, 0, reasons());
+      expect(est.modelOutputs).toHaveLength(1);
+      expect(est.modelOutputs[0]).not.toHaveProperty("effort");
+      const flat = estimateRun([grok], jury, 0);
+      expect(flat.modelOutputs).toEqual([]);
+      expect(est.estCostUSD.low).toBeGreaterThan(flat.estCostUSD.low * 4);
+      expect(est.estCostUSD.high).toBeGreaterThan(flat.estCostUSD.high * 10);
+    });
+
+    it("a small limit caps the answer, never the reasoning", () => {
+      const est = estimateRun([grok], jury, 0, reasons("xhigh", 800));
+      expect(est.modelOutputs[0]).toMatchObject({
+        typicalOutputTokens: 800 + R.xhigh.tokens,
+        outputLimit: 800,
+        highOutputTokens: 800 + R.xhigh.most,
+      });
+      expect(est.estCostUSD.low).toBeCloseTo(grokCost(350, 800 + R.xhigh.tokens), 10);
+      expect(est.estCostUSD.high).toBeCloseTo(grokCost(350, 800 + R.xhigh.most), 10);
+    });
+
+    it("a larger limit raises the high figure, and the typical answer stays", () => {
+      const est = estimateRun([grok], jury, 0, reasons("low", 8_000));
+      expect(est.modelOutputs[0]).toMatchObject({
+        typicalOutputTokens: A.typicalOutputTokens + R.low.tokens,
+        highOutputTokens: 8_000 + R.low.most,
+      });
+    });
+
+    it("re-reads an earlier answer at the size of the answer, never of the reasoning", () => {
+      const debate = opts({ rounds: 2, earlyStop: false });
+      const est = estimateRun([grok, grok], debate, 0, reasons("xhigh"));
+      const read = (answer: number) => 350 + 2.5 * (answer + A.contextFramingTokens);
+      const typical = A.typicalOutputTokens + R.xhigh.tokens;
+      const most = A.maxOutputTokens + R.xhigh.most;
+      expect(est.estCostUSD.low).toBeCloseTo(
+        2 * grokCost(350, typical) + 2 * grokCost(read(A.typicalOutputTokens), typical),
+        10,
+      );
+      expect(est.estCostUSD.high).toBeCloseTo(
+        2 * grokCost(350, most) + 2 * grokCost(read(A.maxOutputTokens), most),
+        10,
+      );
+    });
+
+    it("takes the reasoning measured at its effort; an unmeasured level errs high", () => {
+      const noteAt = (effort?: string) =>
+        estimateRun([grok], jury, 0, reasons(effort)).modelOutputs[0];
+      for (const effort of ["none", "minimal", "low", "medium", "high", "xhigh"]) {
+        expect(noteAt(effort).typicalOutputTokens, effort).toBe(
+          A.typicalOutputTokens + R[effort].tokens,
+        );
+        expect(noteAt(effort).highOutputTokens, effort).toBe(A.maxOutputTokens + R[effort].most);
+      }
+      // Measured in tokens: low and xhigh. `high`, measured in seconds only, and
+      // `medium` take xhigh's tokens; `none` and `minimal` take low's.
+      expect(R.high).toMatchObject({ tokens: R.xhigh.tokens, most: R.xhigh.most });
+      expect(R.medium).toEqual(R.high);
+      expect(R.none).toEqual(R.low);
+      expect(R.minimal).toEqual(R.low);
+      expect(R.low.tokens).toBeLessThan(R.xhigh.tokens);
+      expect(R.low.most).toBeLessThan(R.xhigh.most);
+      expect(R.high.seconds).toBeLessThan(R.xhigh.seconds);
+      for (const level of Object.values(R)) expect(level.most).toBeGreaterThan(level.tokens);
+      // `max` cannot be sent to an OpenAI-compatible provider: no figures for it.
+      expect(R).not.toHaveProperty("max");
+      // No effort known, or one the table does not know: xAI's usual default, `high`.
+      expect(noteAt().typicalOutputTokens).toBe(noteAt("high").typicalOutputTokens);
+      expect(noteAt().highOutputTokens).toBe(noteAt("high").highOutputTokens);
+      expect(noteAt("turbo").typicalOutputTokens).toBe(noteAt("high").typicalOutputTokens);
+    });
+
+    it("a call takes the seconds measured at its effort", () => {
+      const minutes = (seconds: number) => Math.round((seconds / 60) * 10) / 10;
+      const at = (effort?: string) => estimateRun([grok], jury, 0, reasons(effort)).estMinutes;
+      expect(at("xhigh")).toBe(minutes(R.xhigh.seconds));
+      expect(at("high")).toBe(minutes(R.high.seconds));
+      expect(at("low")).toBe(minutes(R.low.seconds));
+      expect(at()).toBe(minutes(R.high.seconds));
+      // A parallel group waits for its slowest call, a thinking seat included.
+      expect(
+        estimateRun([grok, cheap, fable], jury, 0, { ...reasons("xhigh"), ...thinking("max") })
+          .estMinutes,
+      ).toBe(minutes(Math.max(R.xhigh.seconds, THINKING_BY_EFFORT.max.seconds)));
+      expect(estimateRun([grok, cheap], jury, 0, reasons("xhigh")).estMinutes).toBe(
+        minutes(R.xhigh.seconds),
+      );
+    });
+
+    it("as the judge it is counted the same way, by its composite id", () => {
+      const judged = opts({
+        engine: "blind-jury",
+        judgeEnabled: true,
+        judgeModelId: "grok:grok-4.7",
+      });
+      const est = estimateRun([cheap, cheap], judged, 0, reasons("xhigh"));
+      const answers = (answer: number) => 2 * (answer + A.contextFramingTokens);
+      expect(est.estCostUSD.low).toBeCloseTo(
+        2 * miniCost(350, A.typicalOutputTokens) +
+          grokCost(350 + answers(A.typicalOutputTokens), A.typicalOutputTokens + R.xhigh.tokens),
+        10,
+      );
+      expect(est.modelOutputs.map((m) => m.modelId)).toEqual(["grok-4.7"]);
+    });
+
+    it("warns about the cost cap on the high figure, reasoning included", () => {
+      // Three calls: 3 x (1,500 + 27,000) x $6 / 1M = $0.513 and a little input.
+      const capped = (cap: number) =>
+        estimateRun(
+          [grok, grok, grok],
+          opts({ engine: "blind-jury", costCapUSD: cap }),
+          0,
+          reasons("xhigh"),
+        );
+      expect(capped(0.5).exceedsCostCap).toBe(true);
+      expect(capped(0.5).estCostUSD.low).toBeLessThan(0.5);
+      expect(capped(0.6).exceedsCostCap).toBe(false);
+      expect(
+        estimateRun([grok, grok, grok], opts({ engine: "blind-jury", costCapUSD: 0.5 }))
+          .exceedsCostCap,
+      ).toBe(false);
+    });
+
+    it("a profile that also says the model thinks is counted as thinking only", () => {
+      // The server never sends both; were it to, the limit holds the thinking.
+      const both: OutputProfiles = {
+        "grok:grok-4.7": {
+          outputLimit: LIMIT,
+          thinks: true,
+          reasonsOutsideLimit: true,
+          effort: "xhigh",
+        },
+      };
+      const est = estimateRun([grok], jury, 0, both);
+      expect(est.modelOutputs[0]).toMatchObject({
+        thinks: true,
+        reasonsOutsideLimit: false,
+        typicalOutputTokens: A.typicalOutputTokens + THINKING_BY_EFFORT.xhigh.tokens,
+        highOutputTokens: LIMIT,
+      });
+    });
+
+    it("another provider's model with an effort is still named as not counted", () => {
+      const est = estimateRun([grok, cheap], jury, 0, {
+        ...reasons("xhigh"),
+        "openai:gpt-4o-mini": { outputLimit: A.maxOutputTokens, thinks: false, effort: "high" },
+      });
+      expect(est.uncountedReasoningModels).toEqual(["gpt-4o-mini"]);
+      expect(est.modelOutputs.map((m) => m.modelId)).toEqual(["grok-4.7"]);
+      // `reasonsOutsideLimit: false` is the same as leaving it out.
+      const explicit = estimateRun([cheap], jury, 0, {
+        "openai:gpt-4o-mini": {
+          outputLimit: A.maxOutputTokens,
+          thinks: false,
+          reasonsOutsideLimit: false,
+          effort: "high",
+        },
+      });
+      expect(explicit.uncountedReasoningModels).toEqual(["gpt-4o-mini"]);
+      expect(explicit.modelOutputs).toEqual([]);
+    });
+
+    it("the same model through two providers, one of them xAI, is listed each way", () => {
+      const relayed = seat("relay", "grok-4.7");
+      const est = estimateRun([grok, relayed], jury, 0, {
+        ...reasons(undefined, 3_000),
+        "relay:grok-4.7": { outputLimit: 3_000, thinks: false },
+      });
+      expect(est.modelOutputs.map((m) => [m.reasonsOutsideLimit, m.highOutputTokens])).toEqual([
+        [true, 3_000 + R.high.most],
+        [false, 3_000],
+      ]);
+    });
+
+    it("the sweep counts it in every engine, and lists it once", () => {
+      const options = { ...base, randomizeOrder: false, judgeEnabled: false };
+      const sweep = estimateSweep([grok, cheap], options, 0, reasons("xhigh"));
+      const flat = estimateSweep([grok, cheap], options, 0);
+      expect(sweep.modelOutputs).toHaveLength(1);
+      expect(sweep.modelOutputs[0]).toMatchObject({
+        modelId: "grok-4.7",
+        reasonsOutsideLimit: true,
+        highOutputTokens: A.maxOutputTokens + R.xhigh.most,
+      });
+      expect(sweep.estCostUSD.low).toBeGreaterThan(flat.estCostUSD.low);
+      expect(sweep.estCostUSD.high).toBeGreaterThan(flat.estCostUSD.high * 5);
+      expect(sweep.estMinutes).toBeGreaterThan(flat.estMinutes);
+      expect(sweep.uncountedReasoningModels).toEqual([]);
+    });
   });
 
   it("finds the judge's profile by its composite id, and the claims call follows the judge", () => {

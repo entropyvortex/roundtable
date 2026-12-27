@@ -94,18 +94,23 @@ export default function EstimateBar({ onRun, onSweep, onCancel, className }: Est
         {fmt(A.maxOutputTokens)}) and ~{A.secondsPerCall} s per call.
       </span>
       {estimate.modelOutputs.map((m) => (
-        <span key={`${m.modelId}-${m.effort ?? ""}-${m.outputLimit}-${m.thinks}`}>
+        <span
+          key={`${m.modelId}-${m.effort ?? ""}-${m.outputLimit}-${m.thinks}-${m.reasonsOutsideLimit}`}
+        >
           {m.thinks
             ? `${m.modelId} thinks${m.effort ? ` at effort ${m.effort}` : ""}, and thinking is billed as output: ~${fmt(m.typicalOutputTokens)} tokens per call, at most ${fmt(m.outputLimit)}.`
-            : `${m.modelId}: at most ${fmt(m.outputLimit)} output tokens per call, as its provider is set up.`}
+            : m.reasonsOutsideLimit
+              ? `${m.modelId} reasons${m.effort ? ` at effort ${m.effort}` : ""}, and its provider bills that as output on top of the ${fmt(m.outputLimit)}-token limit: ~${fmt(m.typicalOutputTokens)} tokens per call. Nothing bounds it: the high figure counts ${fmt(m.highOutputTokens)} per call, the most measured, and is not a ceiling.`
+              : `${m.modelId}: at most ${fmt(m.outputLimit)} output tokens per call, as its provider is set up.`}
         </span>
       ))}
-      {estimate.modelOutputs.length > 0 && (
+      {estimate.modelOutputs.some((m) => !m.reasonsOutsideLimit) && (
         <span>The high figure has every call use its whole limit.</span>
       )}
-      {estimate.modelOutputs.some((m) => m.thinks) && (
+      {estimate.modelOutputs.some((m) => m.thinks || m.reasonsOutsideLimit) && (
         <span>
-          Thinking varies a lot from call to call, so the low figure is a typical run, not a floor.
+          Thinking and reasoning vary a lot from call to call, so the low figure is a typical run,
+          not a floor.
         </span>
       )}
       {estimate.uncountedReasoningModels.length > 0 && (

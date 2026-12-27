@@ -238,12 +238,62 @@ describe("EstimateBar", () => {
       );
       expect(tip).toHaveTextContent("The high figure has every call use its whole limit.");
       expect(tip).toHaveTextContent(
-        "Thinking varies a lot from call to call, so the low figure is a typical run, not a floor.",
+        "Thinking and reasoning vary a lot from call to call, so the low figure is a typical run, not a floor.",
       );
       expect(tip).toHaveTextContent(
         "Not counted, in cost or in time: reasoning that gpt-4o may be billed outside the output limit. The high figure is not a ceiling for such a model.",
       );
       expect(tip).toHaveTextContent(/1,200 output tokens per answer \(at most 1,500\)/);
+      expect(tip).not.toHaveTextContent(/on top of/);
+    });
+
+    it("says how a model that reasons outside its limit is counted, and that nothing bounds it", () => {
+      const reasons = { outputLimit: 1500, thinks: false, reasonsOutsideLimit: true };
+      seedThinking({ [MODELS[0].id]: { ...reasons, effort: "xhigh" } });
+      renderBar();
+      const tip = screen.getByRole("tooltip", { hidden: true });
+      expect(tip).toHaveTextContent(
+        "gpt-4o reasons at effort xhigh, and its provider bills that as output on top of the 1,500-token limit: ~6,900 tokens per call. Nothing bounds it: the high figure counts 28,500 per call, the most measured, and is not a ceiling.",
+      );
+      expect(tip).toHaveTextContent(
+        "Thinking and reasoning vary a lot from call to call, so the low figure is a typical run, not a floor.",
+      );
+      // Counted, so not named as left out; and no call of this panel stops at a limit.
+      expect(tip).not.toHaveTextContent(/Not counted/);
+      expect(tip).not.toHaveTextContent(/whole limit/);
+      expect(tip).not.toHaveTextContent(/as its provider is set up/);
+      const { participants, options, prompt } = useArenaStore.getState();
+      const profiles = useArenaStore.getState().outputProfiles;
+      const flat = estimateRun(participants, options, prompt.length);
+      const real = estimateRun(participants, options, prompt.length, profiles);
+      // The other seat (no profile here) is counted at the engine's figures in both.
+      expect(real.estCostUSD.high).toBeGreaterThan(flat.estCostUSD.high * 3);
+      expect(real.estCostUSD.low).toBeGreaterThan(flat.estCostUSD.low);
+      expect(screen.getByText(formatEstimate(real))).toBeInTheDocument();
+      expect(screen.queryByText(formatEstimate(flat))).not.toBeInTheDocument();
+    });
+
+    it("names no effort for a model whose effort the server could not tell", () => {
+      seedThinking({
+        [MODELS[0].id]: { outputLimit: 1500, thinks: false, reasonsOutsideLimit: true },
+      });
+      renderBar();
+      expect(screen.getByRole("tooltip", { hidden: true })).toHaveTextContent(
+        "gpt-4o reasons, and its provider bills that as output on top of the 1,500-token limit: ~6,900 tokens per call.",
+      );
+    });
+
+    it("keeps each kind of model's line when a panel has both", () => {
+      seedThinking({
+        [FABLE.id]: { outputLimit: 64_000, thinks: true, effort: "max" },
+        [MODELS[0].id]: { outputLimit: 1500, thinks: false, reasonsOutsideLimit: true },
+      });
+      renderBar();
+      const tip = screen.getByRole("tooltip", { hidden: true });
+      expect(tip).toHaveTextContent(/claude-fable-5-2 thinks at effort max/);
+      expect(tip).toHaveTextContent(/gpt-4o reasons, and its provider bills that/);
+      // The thinking model's calls do stop at their limit.
+      expect(tip).toHaveTextContent("The high figure has every call use its whole limit.");
     });
 
     it("names a provider's own limit for a model that does not think", () => {

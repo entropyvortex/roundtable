@@ -22,14 +22,19 @@
 //     answer plus the thinking measured at the entry's effort
 //     (THINKING_BY_EFFORT). Pessimistic: the limit, since nothing lower
 //     bounds the bill.
+//   – A model that reasons outside its limit (an xAI model): the limit
+//     bounds only the answer, and the reasoning is billed as output on top
+//     of it. Typical: the answer plus the reasoning measured at the
+//     model's effort (REASONING_OUTSIDE_LIMIT_BY_EFFORT). Pessimistic: the
+//     limit plus the most reasoning one call was seen to use. Nothing
+//     bounds that reasoning, so for such a model the high figure is NOT an
+//     upper bound.
 //   – Any other model: typical is the answer, pessimistic is its limit
-//     (1,500 unless the provider entry sets its own). Reasoning that a
-//     provider bills outside that limit is NOT counted, in tokens or in
-//     seconds: the server cannot know which providers do that. For such a
-//     model the high figure is not an upper bound. Measured on Grok 4.7
-//     with a 1,500 limit: a mean of 5,700 reasoning tokens and 106 s per
-//     call at effort `xhigh`, 8,900 and 147 s at `max`, and 43,000 tokens
-//     on one call. `uncountedReasoningModels` names the models concerned.
+//     (1,500 unless the provider entry sets its own). Whether another
+//     OpenAI-compatible provider bills reasoning outside the limit is not
+//     known to the server, so such reasoning is NOT counted, in tokens or
+//     in seconds; `uncountedReasoningModels` names the models whose entry
+//     sets an effort.
 //   – A model the server sent no profile for is counted as the second kind.
 // • Each call's input = ~350 tokens of system prompt (persona + round
 //   instructions + format rules) + the question + every prior response
@@ -70,7 +75,8 @@
 //   cost between the two figures and one, a two-round Debate, a third of
 //   the low figure.
 // • Time: ~25 s per call (≈1,200 tokens at ~60 tok/s plus first-token
-//   latency); a call that thinks takes the seconds measured at its effort.
+//   latency); a call that thinks, or reasons outside its limit, takes the
+//   seconds measured at its effort.
 //   A parallel group costs its slowest call; sequential calls add up.
 //   `estMinutes` is for maxRounds at typical output.
 
@@ -119,6 +125,39 @@ export const THINKING_BY_EFFORT: Readonly<Record<string, { tokens: number; secon
 /** No effort in the provider entry: the model's own default, which is `high` at most. */
 const DEFAULT_THINKING = THINKING_BY_EFFORT.high;
 
+/**
+ * A call to a model that reasons outside its output limit (xAI), by reasoning
+ * effort: the output tokens billed for reasoning on top of the answer
+ * (`tokens`), the seconds the call takes, and the most reasoning one call was
+ * seen to use (`most`, what the high figure counts, since no limit bounds it).
+ * All measured on Grok 4.7 with a 1,500-token limit, on seats and judges of
+ * Debate, Blind jury and Red team runs:
+ *
+ * - `low`: 3 calls. 500 tokens (200 to 960); 10 to 28 s.
+ * - `high`: 12 calls at the model's default effort, which xAI's model list
+ *   gives as `high`. 66 s (18 to 381). Their reasoning tokens were NOT
+ *   recorded (the runs predate the meter that counts them), so `tokens` and
+ *   `most` take `xhigh`'s figures and err high.
+ * - `xhigh`: 17 calls. 5,700 tokens (850 to 27,100); 106 s (17 to 566).
+ *
+ * `medium` takes `high`'s figures; `none` and `minimal` take `low`'s. Other
+ * xAI models are counted on these figures too. `max` cannot be sent to an
+ * OpenAI-compatible provider (lib/core-caller.ts) and has no entry.
+ */
+export const REASONING_OUTSIDE_LIMIT_BY_EFFORT: Readonly<
+  Record<string, { tokens: number; seconds: number; most: number }>
+> = {
+  none: { tokens: 500, seconds: 25, most: 1_000 },
+  minimal: { tokens: 500, seconds: 25, most: 1_000 },
+  low: { tokens: 500, seconds: 25, most: 1_000 },
+  medium: { tokens: 5_700, seconds: 65, most: 27_000 },
+  high: { tokens: 5_700, seconds: 65, most: 27_000 },
+  xhigh: { tokens: 5_700, seconds: 105, most: 27_000 },
+};
+
+/** No effort known for the model: `high`, the default of xAI's current models. */
+const DEFAULT_REASONING_OUTSIDE_LIMIT = REASONING_OUTSIDE_LIMIT_BY_EFFORT.high;
+
 /** A model the server sent no profile for: the engine's limit, no thinking. */
 const DEFAULT_PROFILE: ModelOutputProfile = {
   outputLimit: ESTIMATE_ASSUMPTIONS.maxOutputTokens,
@@ -130,10 +169,18 @@ export interface ModelOutputNote {
   /** Bare model id, as shown to the user. */
   modelId: string;
   thinks: boolean;
+  /** True when the model's reasoning is billed on top of `outputLimit`. */
+  reasonsOutsideLimit: boolean;
   effort?: string;
   /** Output tokens billed per call: the typical figure and the limit. */
   typicalOutputTokens: number;
   outputLimit: number;
+  /**
+   * Output tokens one call is counted at in the high figure: `outputLimit`,
+   * plus the most reasoning seen on one call for a model that reasons outside
+   * its limit (for which it is not a ceiling).
+   */
+  highOutputTokens: number;
 }
 
 export interface RunEstimate {
@@ -152,13 +199,15 @@ export interface RunEstimate {
   exceedsCostCap: boolean;
   /**
    * The models of this run whose calls are not counted at the default figures
-   * (they think, or their provider sets its own output limit), one entry per
-   * model. Empty for a run counted the default way throughout.
+   * (they think, they reason outside their limit, or their provider sets its
+   * own output limit), one entry per model. Empty for a run counted the
+   * default way throughout.
    */
   modelOutputs: ModelOutputNote[];
   /**
-   * Models that do not think here but whose provider entry sets an effort:
-   * reasoning billed outside their output limit is not in the estimate.
+   * Models whose provider entry sets an effort and which neither think nor
+   * are known to reason outside their limit: reasoning their provider may
+   * bill outside the output limit is not in the estimate.
    */
   uncountedReasoningModels: string[];
 }
@@ -200,16 +249,34 @@ function thinkingFor(profile: ModelOutputProfile): { tokens: number; seconds: nu
   return (profile.effort && THINKING_BY_EFFORT[profile.effort]) || DEFAULT_THINKING;
 }
 
-/** Output tokens one call to the model is billed: the typical figure, or its limit. */
+/** Reasoning billed on top of the limit, or null for a model that has none. */
+function reasoningOutsideLimit(
+  profile: ModelOutputProfile,
+): { tokens: number; seconds: number; most: number } | null {
+  if (!profile.reasonsOutsideLimit || profile.thinks) return null;
+  return (
+    (profile.effort && REASONING_OUTSIDE_LIMIT_BY_EFFORT[profile.effort]) ||
+    DEFAULT_REASONING_OUTSIDE_LIMIT
+  );
+}
+
+/**
+ * Output tokens one call to the model is billed: the typical figure, or the
+ * most it is counted at. What the limit bounds (the answer and, for a model
+ * that thinks, its thinking) stops at the limit; reasoning billed outside the
+ * limit is added after it.
+ */
 function billedOutput(profile: ModelOutputProfile, scenario: Scenario): number {
-  if (scenario === "high") return profile.outputLimit;
+  const outside = reasoningOutsideLimit(profile);
+  if (scenario === "high") return profile.outputLimit + (outside ? outside.most : 0);
   const typical =
     ESTIMATE_ASSUMPTIONS.typicalOutputTokens + (profile.thinks ? thinkingFor(profile).tokens : 0);
-  return Math.min(typical, profile.outputLimit);
+  return Math.min(typical, profile.outputLimit) + (outside ? outside.tokens : 0);
 }
 
 function secondsPerCall(profile: ModelOutputProfile): number {
-  return profile.thinks ? thinkingFor(profile).seconds : ESTIMATE_ASSUMPTIONS.secondsPerCall;
+  if (profile.thinks) return thinkingFor(profile).seconds;
+  return reasoningOutsideLimit(profile)?.seconds ?? ESTIMATE_ASSUMPTIONS.secondsPerCall;
 }
 
 function clampRounds(n: number): number {
@@ -401,16 +468,19 @@ export function estimateRun(
     const p = getModelPricing(c.modelId);
     if (p.input === 0 && p.output === 0) unpriced.add(c.displayId);
     const { thinks, effort, outputLimit } = c.profile;
-    if (thinks || outputLimit !== A.maxOutputTokens) {
-      outputs.set(`${c.displayId}\n${thinks}\n${effort ?? ""}\n${outputLimit}`, {
+    const outside = reasoningOutsideLimit(c.profile) !== null;
+    if (thinks || outside || outputLimit !== A.maxOutputTokens) {
+      outputs.set(`${c.displayId}\n${thinks}\n${outside}\n${effort ?? ""}\n${outputLimit}`, {
         modelId: c.displayId,
         thinks,
+        reasonsOutsideLimit: outside,
         ...(effort !== undefined ? { effort } : {}),
         typicalOutputTokens: billedOutput(c.profile, "typical"),
         outputLimit,
+        highOutputTokens: billedOutput(c.profile, "high"),
       });
     }
-    if (!thinks && effort !== undefined) uncountedReasoning.add(c.displayId);
+    if (!thinks && !outside && effort !== undefined) uncountedReasoning.add(c.displayId);
   }
 
   const lowCost = planCost(low);

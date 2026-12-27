@@ -65,7 +65,17 @@ export interface ModelOutputProfile {
   outputLimit: number;
   /** True when the model thinks and its thinking counts against `outputLimit` (Claude). */
   thinks: boolean;
-  /** The provider entry's `effort`, when it sets one. */
+  /**
+   * True when the model reasons before it answers and its provider bills that
+   * reasoning as output on top of `outputLimit`, which bounds only the answer
+   * (xAI). Never set together with `thinks`.
+   */
+  reasonsOutsideLimit?: boolean;
+  /**
+   * The effort the model thinks or reasons at: the provider entry's `effort`
+   * when it sets one, else, for a model that reasons outside its limit, the
+   * default its provider's model list states.
+   */
   effort?: string;
 }
 
