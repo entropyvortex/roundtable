@@ -227,6 +227,18 @@ Click **Run all three engines** instead of **Run** to send the same question thr
 
 Sweep is sequential to respect rate limits; Esc or the Stop button tears down the active run while preserving any engines that already completed. Because a sweep is roughly 3× the cost of a single run, the pre-run estimate shows the sweep total and the **cost cap** in the Protocol section is the recommended companion control.
 
+### Follow-up Turns
+
+A finished run ends with an **Ask a follow-up** box (the header's **Follow up** button jumps to it). A follow-up is a new run in which the panel is first told what the earlier turns asked and concluded, so "What would change that?" or "Now attack that conclusion" can be asked without restating the question. Each turn is a complete run of its own, with its own rounds, score, ledger, export and History entry; what links them is the hand-over.
+
+- **What is handed over.** For every earlier turn: its question and a digest of what the panel concluded. The digest is built by the app, not written by a model: the engine and consensus score, a Red team run's attack tally (counted again from the transcript), then the judge's synthesis, or each seat's final position, shortened, when no judge wrote one. The panel is not shown the earlier transcripts.
+- **It is shown to you as it was sent.** A follow-up run opens with **Earlier in this conversation**, the same text its panel was given. Its header and its History row mark it as a follow-up with its turn number, and both exports carry the earlier turns.
+- **The engine can change from turn to turn.** Debate a question, then put the conclusion to a Red team, then ask a Blind jury for a plan. Statements from earlier turns are background, and the panel is told so: in a Red team follow-up an attack is meant to quote what its target wrote in the current turn, and a quote lifted from an earlier turn is flagged by the quote check as one the target never wrote.
+- **The hand-over has a fixed size.** At most 12 earlier turns and 12,000 characters, newest first, with each question cut to 1,500 characters and each conclusion to 4,000. A turn that no longer fits whole keeps a shortened question only, and after that the oldest turns are left out; the trail says which. If a question carried a long pasted text, repeat what still matters in the follow-up: the box says so when that applies. A long conversation therefore adds no more to each call than a short one, and the composer's estimate includes it.
+- **Where it stops.** **Re-run** asks the same turn again with the same hand-over. **Run** in Setup and **Run all three engines** start a new conversation. A shared (`#rt=…`) run shows its earlier turns but cannot be continued or re-run, and Compare attempts has no follow-up.
+
+The server keeps nothing between requests, so the earlier turns travel with each follow-up request as text from the browser, like the question. They are cleaned and cut to the budget on the server and placed in user messages only, inside a block the server frames as background, never in a system prompt. [SECURITY.md](SECURITY.md) (principle 10) says what that does and does not protect.
+
 ### Custom Persona Builder
 
 The persona menu now includes a **Build a custom persona…** entry. Instead of free-text, the builder exposes six axes — Risk tolerance, Optimism, Evidence bar, Formality, Verbosity, Contrarian streak — each with three levels (low / mid / high). The server composes the system prompt from a small library of vetted phrase fragments, one per `(axis, level)`. The user-typed name is sanitised to a Unicode-letter / digit / space / `._-'` allowlist and capped to 32 chars; user-typed prompt text never reaches the LLM.
@@ -330,7 +342,7 @@ The following are deliberate non-goals for v1 but would further tighten the prot
 
 This is an experimental research demo with **no authentication**. Anyone who can reach the URL can spend your provider keys. Read [SECURITY.md](SECURITY.md) before deploying.
 
-The codebase has been built with defense-in-depth in mind — server-side persona rebuilds (the client cannot inject a `systemPrompt`), an axis-only custom-persona builder (no user free-text reaches the LLM), participant ids reduced to short plain tokens before they are written into a prompt, other participants' text kept in user messages, per-IP rate limiting, server-side input validation, an optional cost cap that hard-aborts a run when the running estimate crosses a USD threshold, a strict claim-extractor parser that rejects fabricated quotes, and a Red team ledger that is computed from the transcript, quotes included, wherever a saved or shared run is shown or exported (the copy a link carries is never read). Details and threat model in [SECURITY.md](SECURITY.md).
+The codebase has been built with defense-in-depth in mind — server-side persona rebuilds (the client cannot inject a `systemPrompt`), an axis-only custom-persona builder (no user free-text reaches the LLM), participant ids reduced to short plain tokens before they are written into a prompt, other participants' text and a follow-up's earlier turns kept in user messages (the earlier turns within a fixed size), per-IP rate limiting, server-side input validation, an optional cost cap that hard-aborts a run when the running estimate crosses a USD threshold, a strict claim-extractor parser that rejects fabricated quotes, and a Red team ledger that is computed from the transcript, quotes included, wherever a saved or shared run is shown or exported (the copy a link carries is never read). Details and threat model in [SECURITY.md](SECURITY.md).
 
 ---
 
@@ -345,6 +357,7 @@ The codebase has been built with defense-in-depth in mind — server-side person
 | **Pre-run Estimate**                    | Before you run: calls, rounds, a low–high USD range and minutes for the current panel and engine (and for all three engines). Assumptions are listed next to the number; Run stays disabled with a plain reason ("Add at least 2 seats", "Write a question") until the run is valid                          |
 | **Run History**                         | Every completed run (and every engine of a sweep) is saved automatically in your browser (`localStorage`, up to 50). Search, filter by engine, add notes, export, delete, and reopen a run to read or re-run it                                                                                              |
 | **Compare Runs**                        | Pick two saved runs for a side-by-side table: score, Red team attack tally, judge majority, contradictions, panel, cost, and each participant's final confidence                                                                                                                                             |
+| **Follow-up Turns**                     | Ask the panel a next question about a finished run. It is told what the earlier turns asked and concluded (a digest the app builds, within a fixed 12,000-character budget), the engine can change from turn to turn, and each turn stays a full run of its own in History                                   |
 | **Engine Sweep**                        | One click runs the same question through all three engines in turn; a **Compare engines** table shows score, label, contradictions, spread flags, judge majority, cost and tokens per engine, and opens any engine's full run                                                                                |
 | **7 Built-in Personas + Panel Presets** | Risk Analyst, First-Principles Engineer, VC Specialist, Scientific Skeptic, Optimistic Futurist, Devil's Advocate, Domain Expert — or a preset panel (Balanced, Red team, Investor lens) spread across your providers                                                                                        |
 | **Custom Persona Builder**              | Build session-scoped personas by tuning six axes (risk tolerance, optimism, evidence bar, formality, verbosity, contrarian streak) — server composes the prompt from vetted phrase fragments, no user free-text reaches the LLM, no jailbreak surface                                                        |
@@ -523,7 +536,7 @@ app/
     consensus/route.ts       SSE streaming endpoint — validates options & dispatches to the engine
     adjudicate/route.ts      SSE endpoint for Compare attempts — validates attempts, checks and jurors
     providers/route.ts       Returns client-safe model list (no secrets)
-  page.tsx                   AppShell + Setup / Run / History; SSE processor, sweep, Stop/Esc, permalinks, history auto-save
+  page.tsx                   AppShell + Setup / Run / History; SSE processor, sweep, follow-ups, Stop/Esc, permalinks, history auto-save
   layout.tsx                 Root layout — Inter font, pre-paint theme script, Sonner toasts
   globals.css                Design tokens (light + dark) and markdown prose styles
 components/
@@ -543,9 +556,9 @@ components/
     EstimateBar.tsx          Pre-run estimate, Run / Run all three engines, the reason Run is disabled
     GettingStarted.tsx       Three-step explainer shown until the first run is saved
   run/
-    RunView.tsx              Header, Compare engines, then Brief + Signals beside the Transcript (tabs below lg)
+    RunView.tsx              Header, earlier turns, Compare engines, Brief + Signals beside the Transcript (tabs below lg), follow-up box
     CompareView.tsx          Compare attempts result: verdict, ranking, agreement, jurors, findings, synthesis
-    RunHeader.tsx            Question, engine, panel, status line; Stop / Export / Re-run / New run
+    RunHeader.tsx            Question, engine, panel, status line; Stop / Export / Follow up / Re-run / New run
     Brief.tsx                Answer first: score + label, judge verdict, where they split, who moved
     AttackLedger.tsx         Red team "Stress test": tally, per-seat result, one card per attack with jump-to
     WhoMoved.tsx             First → last confidence per participant, biggest shift first
@@ -554,6 +567,8 @@ components/
     RoundNav.tsx             Round segmented control with each round's score
     ResponseCard.tsx         Response / streaming / pending / error cards (anchored for jump-to)
     CompareEngines.tsx       Sweep comparison table; opens one engine's run
+    FollowUp.tsx             "Ask a follow-up": the next question, its engine, its estimate, why it cannot be asked
+    ThreadTrail.tsx          "Earlier in this conversation": the turns a follow-up run was given, as given
     BriefSection.tsx         Shared section frame and muted note for the brief
     navigation.ts            Shared transcript navigation (jump to a round or a response)
   history/
@@ -572,6 +587,7 @@ components/
 lib/
   consensus-engine.ts        CVP + Blind Jury + Adversarial Red Team orchestration on ai-consensus-core primitives
   red-team.ts                Red team protocol, pure: prompts, attack / verdict / ruling parsers, quote check, attack ledger
+  thread.ts                  Follow-up turns, pure: a finished run as a turn (digest), cleaning and fitting a thread, the block a panel reads
   core-caller.ts             ai-consensus-core ModelCaller: OpenAI-compatible providers over the Vercel AI SDK (streaming, usage, abort)
   anthropic-caller.ts        Claude through Anthropic's Messages API: per-model capabilities, thinking, effort, refusals
   compare-attempts.ts        Compare attempts on ai-consensus-core's AdjudicationEngine; attempt validation
@@ -584,14 +600,14 @@ lib/
   export.ts                  Download a run as Markdown or JSON
   format.ts                  Cost, token, duration, date, delta and excerpt formatters
   history.ts                 Run history in localStorage (`rt.history.v1`, up to 50, quota-safe)
-  limits.ts                  Input limits mirroring the route (question length, seats, cost cap)
+  limits.ts                  Input limits mirroring the route (question length, seats, cost cap, follow-up thread budget)
   panel-presets.ts           Panel presets mapped onto the available models, cross-provider first
-  run-blocker.ts             The reason a run cannot start yet, in plain words
+  run-blocker.ts             The reason a run, or a follow-up, cannot start yet, in plain words
   score-label.ts             Plain-language labels for scores, rounds and engines
   sweep.ts                   The engine sweep: its engines and the combined estimate
   prompt-library.ts          Example questions for the Setup view
-  session.ts                 Snapshot ↔ Markdown / JSON / URL-hash serializer (incl. claim digests, attack ledger)
-  store.ts                   Zustand global state: config, live run, sweep, current view, snapshot load/save
+  session.ts                 Snapshot ↔ Markdown / JSON / URL-hash serializer (incl. claim digests, attack ledger, earlier turns)
+  store.ts                   Zustand global state: config, live run, sweep, conversation thread, current view, snapshot load/save
   types.ts                   All TypeScript types
 ```
 

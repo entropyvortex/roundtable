@@ -19,6 +19,7 @@ import {
   stripRoundMarkers,
   summarizeLedger,
 } from "./red-team";
+import { sanitizeThread, turnNumber } from "./thread";
 import type { AttackLedger, Participant, RoundResponse, SessionSnapshot } from "./types";
 
 const HASH_KEY = "rt";
@@ -39,6 +40,11 @@ export function snapshotToMarkdown(snapshot: SessionSnapshot): string {
   lines.push("");
   lines.push(`**Prompt**: ${snapshot.prompt}`);
   lines.push(`**Engine**: ${engineName}`);
+  // A record from a link or from storage: trimmed as a request's would be.
+  const thread = sanitizeThread(snapshot.thread);
+  if (thread.length > 0) {
+    lines.push(`**Conversation**: turn ${turnNumber(thread)}, a follow-up`);
+  }
   lines.push(`**Date**: ${date}`);
   if (snapshot.finalScore !== null) {
     lines.push(`**Final consensus score**: ${snapshot.finalScore}%`);
@@ -55,6 +61,21 @@ export function snapshotToMarkdown(snapshot: SessionSnapshot): string {
     lines.push(`- **${p.persona.name}** — ${p.modelInfo.providerName} / ${p.modelInfo.modelId}`);
   }
   lines.push("");
+
+  if (thread.length > 0) {
+    lines.push("## Earlier in this conversation");
+    lines.push(
+      "_What this run's panel was given about the turns before it, as background. Each of those turns is a run of its own; this is the hand-over, not their transcripts._",
+    );
+    lines.push("");
+    for (const t of thread) {
+      lines.push(`### Turn ${t.turn}`);
+      lines.push(`**Question**: ${t.question}`);
+      lines.push("");
+      lines.push(t.digest || "_Only the question was handed over._");
+      lines.push("");
+    }
+  }
 
   // A saved run is read back from storage anyone can edit, so the ledger is
   // computed from the transcript being exported, not taken from the record.
@@ -201,6 +222,10 @@ export function snapshotToJSON(snapshot: SessionSnapshot): string {
   delete out.attackLedger;
   const ledger = ledgerFromTranscript(snapshot.participants, snapshot.rounds);
   if (ledger) out.attackLedger = ledger;
+  // The earlier turns as a run would be given them, not as the record spells them.
+  delete out.thread;
+  const thread = sanitizeThread(snapshot.thread);
+  if (thread.length > 0) out.thread = thread;
   return JSON.stringify(out, null, 2);
 }
 

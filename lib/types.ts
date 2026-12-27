@@ -439,11 +439,29 @@ export interface CompareRunState {
   tokenTotal: TokenUsage | null;
 }
 
+/**
+ * One earlier turn of a conversation, as the panel of a follow-up run is
+ * told about it. The server keeps nothing between requests, so the page
+ * sends these with the follow-up and the server cannot check them: they
+ * are text supplied by the client, trimmed and placed in user messages
+ * only (lib/thread.ts).
+ */
+export interface ThreadTurn {
+  /** The turn's place in the conversation, from 1. */
+  turn: number;
+  /** What was asked. */
+  question: string;
+  /** What the panel concluded, as text. Empty when only the question is kept. */
+  digest: string;
+}
+
 /** Request body for /api/consensus */
 export interface ConsensusRequest {
   prompt: string;
   participants: Participant[];
   options: ConsensusOptions;
+  /** A follow-up run only: the earlier turns, oldest first. */
+  thread?: ThreadTurn[];
 }
 
 /** A frozen snapshot of a completed run — used for export + share links */
@@ -467,6 +485,12 @@ export interface SessionSnapshot {
    * ledger is computed again from `rounds` (`ledgerFromTranscript`).
    */
   attackLedger?: AttackLedger | null;
+  /**
+   * Optional — a follow-up run only: the earlier turns of the conversation
+   * as this run's panel was given them. Each turn of a conversation is its
+   * own snapshot; this is the hand-over between them, not their transcripts.
+   */
+  thread?: ThreadTurn[];
   tokenTotal: TokenUsage | null;
   createdAt: number;
 }
@@ -541,6 +565,13 @@ export interface ArenaState {
    * a run starts or loads, and after `reset`.
    */
   runOptions: ConsensusOptions | null;
+  /**
+   * The earlier turns of the conversation the run in the store belongs to,
+   * as its panel was (or will be) given them; empty for a first question.
+   * Re-run sends it again, a follow-up extends it, a run started from Setup
+   * and `reset` clear it, and a loaded snapshot brings its own.
+   */
+  thread: ThreadTurn[];
   /** Why the last run failed (`failConsensus`); null while running, after a normal finish or a stop. */
   runError: string | null;
 
@@ -614,6 +645,13 @@ export interface ArenaState {
   completeConsensus: (finalScore: number, summary: string, roundsCompleted: number) => void;
   /** End the run with an error: no final score, `runError` set, spinners cleared. */
   failConsensus: (message: string) => void;
+  /**
+   * Make the finished run in the store an earlier turn and `question` the
+   * one to ask next. The caller then starts the run.
+   */
+  beginFollowUp: (question: string) => void;
+  /** Forget the earlier turns: the next run starts a new conversation. */
+  clearThread: () => void;
   reset: () => void;
 
   // Actions — Compare attempts

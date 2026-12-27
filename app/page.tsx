@@ -5,8 +5,8 @@
 // ─────────────────────────────────────────────────────────────
 // The views read and write the store; this page owns the side effects:
 // loading providers, streaming /api/consensus (SSE → processEvent),
-// the three-engine sweep, Stop / Esc, `#rt=` permalinks, and saving
-// every completed run to history.
+// the three-engine sweep, follow-up turns, Stop / Esc, `#rt=`
+// permalinks, and saving every completed run to history.
 //
 // Switching views never touches a live run: it keeps streaming into
 // the store and the Run tab picks it up again.
@@ -19,7 +19,7 @@ import RunView from "@/components/run/RunView";
 import HistoryView from "@/components/history/HistoryView";
 import { saveCompletedRun, useHistory, type HistoryEntry } from "@/components/history/useHistory";
 import { optionsForEngine } from "@/lib/engine-rules";
-import { getRunBlocker } from "@/lib/run-blocker";
+import { getFollowUpBlocker, getRunBlocker } from "@/lib/run-blocker";
 import { engineLabel } from "@/lib/score-label";
 import { SWEEP_ENGINES } from "@/lib/sweep";
 import { decodeSnapshotFromHash } from "@/lib/session";
@@ -106,7 +106,9 @@ export default function HomePage() {
   }, [handleCancel]);
 
   // ── Run ────────────────────────────────────────────────────
-  const startRun = useCallback(async (engine?: EngineType) => {
+  // `fresh`: the run starts a new conversation (Setup's Run button). Re-run
+  // asks the same turn again, so it keeps the earlier turns.
+  const startRun = useCallback(async (engine?: EngineType, fresh = false) => {
     const state = useArenaStore.getState();
     if (state.isRunning || sweepLoop.current) return;
     const blocker = getRunBlocker(state);
@@ -116,12 +118,13 @@ export default function HomePage() {
     }
     clearPermalinkHash();
     state.clearSweep();
+    if (fresh) state.clearThread();
     state.setView("run");
     toast.info("Run started — Esc stops it");
     await runOneEngine(engine);
   }, []);
 
-  const handleRunConsensus = useCallback(() => startRun(), [startRun]);
+  const handleRunConsensus = useCallback(() => startRun(undefined, true), [startRun]);
 
   // Re-run keeps the engine of the run on screen, which after a sweep leg
   // or an opened Compare engines row is not the one Setup holds.
@@ -129,6 +132,27 @@ export default function HomePage() {
     () => startRun(useArenaStore.getState().runOptions?.engine),
     [startRun],
   );
+
+  // A follow-up is a new run whose panel is told what the earlier turns
+  // concluded. The finished run on screen becomes the latest of them.
+  const handleFollowUp = useCallback(async (question: string, engine: EngineType) => {
+    const state = useArenaStore.getState();
+    if (sweepLoop.current) return;
+    const blocker = getFollowUpBlocker(
+      { ...state, options: optionsForEngine(state.options, engine), runQuestion: state.prompt },
+      question,
+    );
+    if (blocker) {
+      toast.error(blocker);
+      return;
+    }
+    clearPermalinkHash();
+    state.clearSweep();
+    state.beginFollowUp(question.trim());
+    state.setView("run");
+    toast.info("Follow-up started — Esc stops it");
+    await runOneEngine(engine);
+  }, []);
 
   const handleRunSweep = useCallback(async () => {
     const state = useArenaStore.getState();
@@ -139,6 +163,8 @@ export default function HomePage() {
       return;
     }
     clearPermalinkHash();
+    // A sweep asks one question three ways: a new conversation.
+    state.clearThread();
     state.startSweep(SWEEP_ENGINES);
     state.setView("run");
     toast.info(`Sweep started — running ${SWEEP_ENGINES.length} engines in turn. Esc cancels.`);
@@ -233,6 +259,7 @@ export default function HomePage() {
           onNewRun={handleNewRun}
           onRerun={handleRerun}
           onOpenSnapshot={handleOpenSnapshot}
+          onFollowUp={handleFollowUp}
         />
       )}
       {view === "history" && <HistoryView onOpen={handleOpenHistory} />}
@@ -289,6 +316,8 @@ async function runOneEngine(engineOverride?: EngineType): Promise<RunOutcome> {
         prompt: state.prompt.trim(),
         participants: state.participants,
         options: optionsForEngine(state.options, engine),
+        // A follow-up: what the earlier turns asked and concluded.
+        ...(state.thread.length > 0 ? { thread: state.thread } : {}),
       };
   const handleLine = isCompare ? handleCompareSseLine : handleSseLine;
   const failurePrefix = isCompare ? "Compare failed" : "Consensus failed";

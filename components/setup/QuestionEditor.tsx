@@ -9,11 +9,16 @@
 // fills the textarea. Once the user writes their own question the
 // examples fold behind a "Show examples" button so a stray click
 // can't wipe their text.
+//
+// After a follow-up the box holds that follow-up's question. Run from
+// here starts a new conversation, so a note says the earlier turns will
+// not go with it.
 
 import { useId, useState, type KeyboardEvent } from "react";
 import { MAX_PROMPT_LENGTH } from "@/lib/limits";
 import { PROMPT_LIBRARY, type PromptPreset } from "@/lib/prompt-library";
 import { useArenaStore } from "@/lib/store";
+import { turnNumber } from "@/lib/thread";
 import { Button, Card, Textarea, cn } from "@/components/ui";
 
 export interface QuestionEditorProps {
@@ -48,12 +53,14 @@ export default function QuestionEditor({
   const prompt = useArenaStore((s) => s.prompt);
   const setPrompt = useArenaStore((s) => s.setPrompt);
   const isRunning = useArenaStore((s) => s.isRunning);
+  const thread = useArenaStore((s) => s.thread);
 
   const uid = useId();
   const headingId = `question-${uid}`;
   const helpId = `question-help-${uid}`;
   const countId = `question-count-${uid}`;
   const errorId = `question-error-${uid}`;
+  const threadNoteId = `question-thread-${uid}`;
   const examplesId = `question-examples-${uid}`;
 
   const [examplesToggled, setExamplesToggled] = useState(false);
@@ -90,7 +97,14 @@ export default function QuestionEditor({
 
       <Textarea
         aria-labelledby={headingId}
-        aria-describedby={[helpId, countId, tooLong ? errorId : null].filter(Boolean).join(" ")}
+        aria-describedby={[
+          helpId,
+          countId,
+          tooLong ? errorId : null,
+          thread.length > 0 ? threadNoteId : null,
+        ]
+          .filter(Boolean)
+          .join(" ")}
         aria-invalid={tooLong || undefined}
         value={prompt}
         onChange={(e) => setPrompt(e.target.value)}
@@ -109,6 +123,13 @@ export default function QuestionEditor({
           ? "The jurors judge every attempt against this. Ctrl or ⌘ + Enter runs it."
           : "One clear question works best. Ctrl or ⌘ + Enter runs it."}
       </p>
+      {thread.length > 0 && (
+        <p id={threadNoteId} className="mt-1 text-[13px] text-fg-muted">
+          This was turn {turnNumber(thread)} of a conversation. Running from here starts a new one,
+          without the earlier turns. To continue the conversation, use Ask a follow-up on the
+          finished run.
+        </p>
+      )}
       {tooLong && (
         <p id={errorId} className="mt-1 text-[13px] text-danger">
           The server accepts up to {NUMBER.format(MAX_PROMPT_LENGTH)} characters. Remove{" "}

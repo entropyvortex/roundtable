@@ -16,6 +16,7 @@ const props = () => ({
   onNewRun: vi.fn(),
   onRerun: vi.fn(),
   onOpenSnapshot: vi.fn(),
+  onFollowUp: vi.fn(),
 });
 const panel = (name: string) => document.getElementById(`run-pane-panel-${name}`)!;
 

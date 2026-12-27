@@ -11,6 +11,7 @@ import type { HistoryEntry } from "@/lib/history";
 import { engineLabel, scoreLabel } from "@/lib/score-label";
 import { exportSnapshot, type ExportFormat } from "@/lib/export";
 import { formatAbsoluteTime, formatCost, formatRelativeTime } from "@/lib/format";
+import { sanitizeThread, turnNumber } from "@/lib/thread";
 import type { Participant } from "@/lib/types";
 import { Badge, Button, Input, Menu, PersonaDot, Tooltip, cn } from "@/components/ui";
 
@@ -187,6 +188,8 @@ export default function RunRow({
   const { snapshot } = entry;
   const label = scoreLabel(entry.score);
   const participants = snapshot.participants ?? [];
+  // 1 for a first question; a follow-up run carries its earlier turns.
+  const followUpTurn = turnNumber(sanitizeThread(snapshot.thread));
 
   const exportAs = (format: ExportFormat) => {
     exportSnapshot(snapshot, format);
@@ -213,6 +216,7 @@ export default function RunRow({
           </h3>
           <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2 text-[13px] text-fg-muted">
             <Badge>{engineLabel(entry.engine, "short")}</Badge>
+            {followUpTurn > 1 && <Badge tone="info">Follow-up · turn {followUpTurn}</Badge>}
             {entry.score === null ? (
               <span>No score</span>
             ) : (

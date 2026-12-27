@@ -30,3 +30,24 @@ export const MAX_CHECKS_PER_ATTEMPT = 8;
 export const MAX_CHECK_NAME_CHARS = 80;
 export const MAX_CHECK_OUTPUT_CHARS = 4_000;
 export const MAX_ATTEMPT_LABEL_CHARS = 60;
+
+/**
+ * Follow-up turns. The earlier turns of a conversation travel with the
+ * request (`thread`) and are trimmed to these sizes by `sanitizeThread`
+ * in lib/thread.ts, on the server and in the page alike. Nothing here
+ * rejects a request: what does not fit is left out, oldest first.
+ */
+/** Earlier turns a request may carry. */
+export const MAX_THREAD_TURNS = 12;
+/** Characters of an earlier turn's question. */
+export const MAX_TURN_QUESTION_CHARS = 1_500;
+/** Characters of an earlier turn's question when its conclusion no longer fits. */
+export const MAX_TURN_QUESTION_ONLY_CHARS = 300;
+/** Characters of what an earlier turn concluded. */
+export const MAX_TURN_DIGEST_CHARS = 4_000;
+/**
+ * Characters of earlier turns given to the panel, however long the
+ * conversation is. Every call of the run reads them, so this bounds what
+ * a follow-up adds to each call's input.
+ */
+export const MAX_THREAD_CONTEXT_CHARS = 12_000;

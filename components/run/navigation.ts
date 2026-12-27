@@ -16,6 +16,8 @@ export const responseAnchorId = (round: number, participantId: string) =>
 export const roundAnchorId = (round: number) => `round-${round}`;
 /** The transcript's round navigation (scrolled into view when the round changes). */
 export const TRANSCRIPT_NAV_ID = "transcript-nav";
+/** The follow-up question box at the end of a finished run. */
+export const FOLLOW_UP_BOX_ID = "follow-up-question";
 
 export interface RoundProgress {
   isRunning: boolean;
@@ -123,6 +125,16 @@ export function scrollToAnchor(
     if (!el.hasAttribute("tabindex")) el.tabIndex = -1;
     el.focus({ preventScroll: true });
   }
+  return true;
+}
+
+/** Bring the follow-up box into view and put the cursor in it. */
+export function focusFollowUpBox(): boolean {
+  if (typeof document === "undefined") return false;
+  const el = document.getElementById(FOLLOW_UP_BOX_ID);
+  if (!el) return false;
+  el.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
+  el.focus({ preventScroll: true });
   return true;
 }
 
