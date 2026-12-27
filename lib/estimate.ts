@@ -7,12 +7,34 @@
 // ASSUMPTIONS (all deliberately simple; the UI labels the result "≈"):
 //
 // • Tokens: ~4 characters per token for the question text.
-// • Every participant / judge / claims call writes ~1,200 output tokens
-//   ("typical"). The engine caps output at 1,500 tokens per call
-//   (MAX_OUTPUT_TOKENS), which we use as the pessimistic figure.
+// • Every participant / judge / claims call writes an answer of ~1,200
+//   output tokens ("typical"). The engine caps the answer at 1,500 tokens
+//   per call (ENGINE_MAX_OUTPUT_TOKENS), which is the pessimistic figure.
+//   (A Claude model that thinks is not held to 1,500: its answer shares
+//   the larger limit with its thinking. Measured answers ran 600 to 2,200
+//   tokens, so the figures for an answer stand.)
+// • What a call is billed is not always its answer. The server sends, for
+//   each model, the output limit a call goes out with and whether the model
+//   thinks (`ModelOutputProfile`, from the same rule the caller applies):
+//   – A model that thinks (a current Claude model) is billed its thinking
+//     as output, and the thinking shares the call's limit with the answer
+//     (64,000 tokens unless the provider entry sets its own). Typical: the
+//     answer plus the thinking measured at the entry's effort
+//     (THINKING_BY_EFFORT). Pessimistic: the limit, since nothing lower
+//     bounds the bill.
+//   – Any other model: typical is the answer, pessimistic is its limit
+//     (1,500 unless the provider entry sets its own). Reasoning that a
+//     provider bills outside that limit is NOT counted, in tokens or in
+//     seconds: the server cannot know which providers do that. For such a
+//     model the high figure is not an upper bound. Measured on Grok 4.7
+//     with a 1,500 limit: a mean of 5,700 reasoning tokens and 106 s per
+//     call at effort `xhigh`, 8,900 and 147 s at `max`, and 43,000 tokens
+//     on one call. `uncountedReasoningModels` names the models concerned.
+//   – A model the server sent no profile for is counted as the second kind.
 // • Each call's input = ~350 tokens of system prompt (persona + round
 //   instructions + format rules) + the question + every prior response
-//   the engine puts in context. A prior response costs its output size
+//   the engine puts in context. A prior response costs its answer (1,200
+//   typical, 1,500 pessimistic: thinking is billed once and never re-read)
 //   plus ~20 tokens of "[Participant … | Confidence …]" framing. So later
 //   rounds are more expensive than earlier ones.
 // • Engines:
@@ -39,21 +61,28 @@
 //     run. Claim extraction (if enabled): +1 call reading the final-round
 //     responses, on the judge model when the judge is on, else on the
 //     first participant's model.
-// • Cost range: low = minRounds at 1,200 output tokens per call;
-//   high = maxRounds at the 1,500-token cap. Models with no entry in the
+// • Cost range: low = minRounds at each model's typical output per call;
+//   high = maxRounds at each model's limit. Models with no entry in the
 //   pricing table count as $0 and are listed in `unpricedModels`.
+//   The low figure is a typical bill, not a floor: thinking varies widely
+//   from call to call (950 to 39,000 tokens at `max`), so a run with few
+//   thinking calls can cost well under it. Of four measured runs, three
+//   cost between the two figures and one, a two-round Debate, a third of
+//   the low figure.
 // • Time: ~25 s per call (≈1,200 tokens at ~60 tok/s plus first-token
-//   latency). Parallel groups cost one call-time; sequential calls add
-//   up. `estMinutes` is for maxRounds.
+//   latency); a call that thinks takes the seconds measured at its effort.
+//   A parallel group costs its slowest call; sequential calls add up.
+//   `estMinutes` is for maxRounds at typical output.
 
 import { MAX_ROUNDS, MIN_ROUNDS } from "./engine-rules";
+import { ENGINE_MAX_OUTPUT_TOKENS } from "./limits";
 import { estimateCost, getModelPricing } from "./pricing";
-import type { ConsensusOptions, ModelInfo } from "./types";
+import type { ConsensusOptions, ModelInfo, ModelOutputProfile } from "./types";
 
 export const ESTIMATE_ASSUMPTIONS = {
   charsPerToken: 4,
   typicalOutputTokens: 1200,
-  maxOutputTokens: 1500,
+  maxOutputTokens: ENGINE_MAX_OUTPUT_TOKENS,
   systemPromptTokens: 350,
   contextFramingTokens: 20,
   /** A Red team attack as its target reads it: quote (≤400 chars), argument (≤1,200 chars), framing. */
@@ -62,6 +91,50 @@ export const ESTIMATE_ASSUMPTIONS = {
   attackListLineTokens: 130,
   secondsPerCall: 25,
 } as const;
+
+/**
+ * A call that thinks, by the provider entry's effort: the output tokens billed
+ * for thinking on top of the answer, and the seconds the call takes. Means of
+ * live calls (seats and judges of Debate, Blind jury and Red team runs), each
+ * sent with a 64,000-token limit:
+ *
+ * - `low`: Claude Fable 5.2, 7 calls. No thinking at all; 8 to 15 s.
+ * - `high`: Claude Opus 5.6, 6 calls. About 280 tokens (100 to 630); 10 to 14 s.
+ * - `max`: Claude Fable 5.2, 16 calls. 16,300 tokens (950 to 39,200); 165 s
+ *   (18 to 360).
+ *
+ * `medium` and `xhigh` were not measured: each takes the measured level above
+ * it, so it errs high. A call that thinks little is counted at the seconds of
+ * any other call. One call at `max` can think for more than twice the mean:
+ * the high figure of the range, which is the call's limit, covers that.
+ */
+export const THINKING_BY_EFFORT: Readonly<Record<string, { tokens: number; seconds: number }>> = {
+  low: { tokens: 0, seconds: 25 },
+  medium: { tokens: 300, seconds: 25 },
+  high: { tokens: 300, seconds: 25 },
+  xhigh: { tokens: 16_000, seconds: 165 },
+  max: { tokens: 16_000, seconds: 165 },
+};
+
+/** No effort in the provider entry: the model's own default, which is `high` at most. */
+const DEFAULT_THINKING = THINKING_BY_EFFORT.high;
+
+/** A model the server sent no profile for: the engine's limit, no thinking. */
+const DEFAULT_PROFILE: ModelOutputProfile = {
+  outputLimit: ESTIMATE_ASSUMPTIONS.maxOutputTokens,
+  thinks: false,
+};
+
+/** How one model's calls are counted, when not at the default figures. */
+export interface ModelOutputNote {
+  /** Bare model id, as shown to the user. */
+  modelId: string;
+  thinks: boolean;
+  effort?: string;
+  /** Output tokens billed per call: the typical figure and the limit. */
+  typicalOutputTokens: number;
+  outputLimit: number;
+}
 
 export interface RunEstimate {
   /** Calls at `maxRounds`, including judge + claim extraction. */
@@ -77,9 +150,28 @@ export interface RunEstimate {
   unpricedModels: string[];
   /** True when a cost cap is set and the high estimate is above it. */
   exceedsCostCap: boolean;
+  /**
+   * The models of this run whose calls are not counted at the default figures
+   * (they think, or their provider sets its own output limit), one entry per
+   * model. Empty for a run counted the default way throughout.
+   */
+  modelOutputs: ModelOutputNote[];
+  /**
+   * Models that do not think here but whose provider entry sets an effort:
+   * reasoning billed outside their output limit is not in the estimate.
+   */
+  uncountedReasoningModels: string[];
 }
 
-export type EstimateParticipant = { modelInfo: Pick<ModelInfo, "modelId"> };
+/** Only `modelInfo.modelId` (pricing) and `modelInfo.id` (the output profile) are read. */
+export type EstimateParticipant = {
+  modelInfo: Pick<ModelInfo, "modelId"> & Partial<Pick<ModelInfo, "id">>;
+};
+
+/** Output profiles by `ModelInfo.id`, as the server sends them with the model list. */
+export type OutputProfiles = Readonly<Record<string, ModelOutputProfile>>;
+
+type Scenario = "typical" | "high";
 export type EstimateOptions = Pick<
   ConsensusOptions,
   "engine" | "rounds" | "blindFirstRound" | "earlyStop" | "judgeEnabled"
@@ -91,14 +183,33 @@ interface PlannedCall {
   modelId: string;
   /** Id shown to the user in `unpricedModels`. */
   displayId: string;
+  /** How the model's calls are counted. */
+  profile: ModelOutputProfile;
   input: number;
+  /** Output tokens billed: the answer and, for a model that thinks, the thinking. */
   output: number;
 }
 
 interface Plan {
   calls: PlannedCall[];
-  /** Sequential call-times (a parallel group counts once). */
-  steps: number;
+  /** Wall-clock seconds: a parallel group costs its slowest call, sequential calls add up. */
+  seconds: number;
+}
+
+function thinkingFor(profile: ModelOutputProfile): { tokens: number; seconds: number } {
+  return (profile.effort && THINKING_BY_EFFORT[profile.effort]) || DEFAULT_THINKING;
+}
+
+/** Output tokens one call to the model is billed: the typical figure, or its limit. */
+function billedOutput(profile: ModelOutputProfile, scenario: Scenario): number {
+  if (scenario === "high") return profile.outputLimit;
+  const typical =
+    ESTIMATE_ASSUMPTIONS.typicalOutputTokens + (profile.thinks ? thinkingFor(profile).tokens : 0);
+  return Math.min(typical, profile.outputLimit);
+}
+
+function secondsPerCall(profile: ModelOutputProfile): number {
+  return profile.thinks ? thinkingFor(profile).seconds : ESTIMATE_ASSUMPTIONS.secondsPerCall;
 }
 
 function clampRounds(n: number): number {
@@ -126,43 +237,65 @@ function planRun(
   participants: readonly EstimateParticipant[],
   options: EstimateOptions,
   rounds: number,
-  outputTokens: number,
+  scenario: Scenario,
   promptTokens: number,
+  profiles: OutputProfiles,
 ): Plan {
   const A = ESTIMATE_ASSUMPTIONS;
   const n = participants.length;
   const base = A.systemPromptTokens + promptTokens;
-  const perResponse = outputTokens + A.contextFramingTokens;
+  // An earlier answer as a later call reads it: the answer only, never the thinking.
+  const answerTokens = scenario === "high" ? A.maxOutputTokens : A.typicalOutputTokens;
+  const perResponse = answerTokens + A.contextFramingTokens;
+  const profileOf = (id: string | undefined) => (id && profiles[id]) || DEFAULT_PROFILE;
+  const seats = participants.map((p) => profileOf(p.modelInfo.id));
+  const seatSeconds = seats.map(secondsPerCall);
+  // Every seat at once takes as long as the slowest; a seat picked in turn takes the average.
+  const slowestSeat = Math.max(...seatSeconds);
+  const everySeatInTurn = seatSeconds.reduce((a, b) => a + b, 0);
   const calls: PlannedCall[] = [];
-  let steps = 0;
+  let seconds = 0;
 
   /** One call per participant; `extraTokens` is context that is not a whole response. */
   const everyone = (contextResponses: number, extraTokens = 0) => {
-    for (const p of participants) {
+    participants.forEach((p, i) => {
       calls.push({
         modelId: p.modelInfo.modelId,
         displayId: p.modelInfo.modelId,
+        profile: seats[i],
         input: Math.round(base + contextResponses * perResponse + extraTokens),
-        output: outputTokens,
+        output: billedOutput(seats[i], scenario),
       });
-    }
+    });
+  };
+  /** One call outside the panel (the judge, claim extraction). */
+  const single = (id: string, displayId: string, input: number) => {
+    const profile = profileOf(id);
+    calls.push({
+      modelId: id,
+      displayId,
+      profile,
+      input: Math.round(input),
+      output: billedOutput(profile, scenario),
+    });
+    seconds += secondsPerCall(profile);
   };
   // Red team: one exchange (an attack and its reply) per defender per attack round.
   const exchanges = options.engine === "adversarial" ? (n - 1) * Math.max(0, rounds - 2) : 0;
 
   if (options.engine === "blind-jury") {
     everyone(0);
-    steps += 1;
+    seconds += slowestSeat;
   } else if (options.engine === "compare-attempts") {
     // Every juror reads the task and every attempt (in the prompt length);
     // a rebuttal round adds the other jurors' verdicts.
     for (let r = 1; r <= rounds; r++) {
       everyone(r === 1 ? 0 : n - 1);
-      steps += 1;
+      seconds += slowestSeat;
     }
   } else if (options.engine === "adversarial") {
     everyone(0); // round 1, parallel
-    steps += 1;
+    seconds += slowestSeat;
     for (let r = 2; r < rounds; r++) {
       // A position is the opening plus, from the second attack round on, the latest statement.
       const blocks = r === 2 ? 1 : 2;
@@ -173,48 +306,50 @@ function planRun(
       const defendersRead = (n - 1) * blocks;
       const extra = (r - 2) * (n - 1) * A.attackListLineTokens + (n - 1) * A.attackTokens;
       everyone((attackerReads + defendersRead) / n, extra / n);
-      steps += n > 1 ? 2 : 1;
+      // The attacker (a seat in turn), then the defenders at once.
+      seconds += everySeatInTurn / n + (n > 1 ? slowestSeat : 0);
     }
     if (rounds >= 2) {
       // Final synthesis, parallel: every opening, then every exchange.
       everyone(n + exchanges, exchanges * A.attackTokens);
-      steps += 1;
+      seconds += slowestSeat;
     }
   } else {
     for (let r = 1; r <= rounds; r++) {
       if (r === 1 && options.blindFirstRound) {
         everyone(0);
-        steps += 1;
+        seconds += slowestSeat;
       } else {
         everyone((r - 1) * n + (n - 1) / 2);
-        steps += n;
+        seconds += everySeatInTurn;
       }
     }
   }
 
   const judgeId = options.judgeEnabled && options.judgeModelId ? options.judgeModelId : null;
   if (judgeId) {
-    calls.push({
-      modelId: judgeId,
-      displayId: bareModelId(judgeId),
-      // A Red team judge also reads the ledger: one entry per attack.
-      input: Math.round(base + n * perResponse + exchanges * A.attackTokens),
-      output: outputTokens,
-    });
-    steps += 1;
+    // A Red team judge also reads the ledger: one entry per attack.
+    single(judgeId, bareModelId(judgeId), base + n * perResponse + exchanges * A.attackTokens);
   }
   if (options.extractClaimsEnabled && options.engine !== "compare-attempts") {
-    const first = participants[0].modelInfo.modelId;
-    calls.push({
-      modelId: judgeId ?? first,
-      displayId: judgeId ? bareModelId(judgeId) : first,
-      input: Math.round(A.systemPromptTokens + n * perResponse),
-      output: outputTokens,
-    });
-    steps += 1;
+    const first = participants[0].modelInfo;
+    const input = A.systemPromptTokens + n * perResponse;
+    if (judgeId) single(judgeId, bareModelId(judgeId), input);
+    else {
+      // The first seat's model: priced by its bare id, profiled by its composite id.
+      const profile = seats[0];
+      calls.push({
+        modelId: first.modelId,
+        displayId: first.modelId,
+        profile,
+        input: Math.round(input),
+        output: billedOutput(profile, scenario),
+      });
+      seconds += secondsPerCall(profile);
+    }
   }
 
-  return { calls, steps };
+  return { calls, seconds };
 }
 
 function planCost(plan: Plan): number {
@@ -225,14 +360,17 @@ function planCost(plan: Plan): number {
  * Estimate how many calls a run will make, what it will cost and how long
  * it will take. See the assumptions at the top of this file.
  *
- * @param participants  the panel (only `modelInfo.modelId` is read)
+ * @param participants  the panel (`modelInfo.modelId` and `modelInfo.id` are read)
  * @param options       the run options from the store
  * @param promptLength  length of the question in characters (default 0)
+ * @param profiles      the output profiles the server sent with the model list
+ *                      (default none: every call at the engine's figures)
  */
 export function estimateRun(
   participants: readonly EstimateParticipant[],
   options: EstimateOptions,
   promptLength = 0,
+  profiles: OutputProfiles = {},
 ): RunEstimate {
   const { minRounds, maxRounds } = roundBounds(options);
   if (participants.length === 0) {
@@ -245,19 +383,34 @@ export function estimateRun(
       estMinutes: 0,
       unpricedModels: [],
       exceedsCostCap: false,
+      modelOutputs: [],
+      uncountedReasoningModels: [],
     };
   }
 
   const A = ESTIMATE_ASSUMPTIONS;
   const promptTokens = Math.ceil(Math.max(0, promptLength) / A.charsPerToken);
-  const low = planRun(participants, options, minRounds, A.typicalOutputTokens, promptTokens);
-  const high = planRun(participants, options, maxRounds, A.maxOutputTokens, promptTokens);
-  const typical = planRun(participants, options, maxRounds, A.typicalOutputTokens, promptTokens);
+  const low = planRun(participants, options, minRounds, "typical", promptTokens, profiles);
+  const high = planRun(participants, options, maxRounds, "high", promptTokens, profiles);
+  const typical = planRun(participants, options, maxRounds, "typical", promptTokens, profiles);
 
   const unpriced = new Set<string>();
+  const outputs = new Map<string, ModelOutputNote>();
+  const uncountedReasoning = new Set<string>();
   for (const c of high.calls) {
     const p = getModelPricing(c.modelId);
     if (p.input === 0 && p.output === 0) unpriced.add(c.displayId);
+    const { thinks, effort, outputLimit } = c.profile;
+    if (thinks || outputLimit !== A.maxOutputTokens) {
+      outputs.set(`${c.displayId}\n${thinks}\n${effort ?? ""}\n${outputLimit}`, {
+        modelId: c.displayId,
+        thinks,
+        ...(effort !== undefined ? { effort } : {}),
+        typicalOutputTokens: billedOutput(c.profile, "typical"),
+        outputLimit,
+      });
+    }
+    if (!thinks && effort !== undefined) uncountedReasoning.add(c.displayId);
   }
 
   const lowCost = planCost(low);
@@ -270,9 +423,11 @@ export function estimateRun(
     minRounds,
     maxRounds,
     estCostUSD: { low: lowCost, high: highCost },
-    estMinutes: Math.round(((typical.steps * A.secondsPerCall) / 60) * 10) / 10,
+    estMinutes: Math.round((typical.seconds / 60) * 10) / 10,
     unpricedModels: [...unpriced],
     exceedsCostCap: cap > 0 && highCost > cap,
+    modelOutputs: [...outputs.values()],
+    uncountedReasoningModels: [...uncountedReasoning],
   };
 }
 

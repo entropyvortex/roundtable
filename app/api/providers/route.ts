@@ -1,23 +1,21 @@
-// GET /api/providers — returns client-safe model list
-// Caches results in memory for 60 seconds to avoid hitting
-// provider APIs on every page load.
+// GET /api/providers — returns the client-safe model list and, for the
+// pre-run estimate, each model's output profile (its output limit, whether
+// it thinks, its provider's effort). Caches results in memory for 60
+// seconds to avoid hitting provider APIs on every page load.
 import { NextResponse } from "next/server";
-import { getModelInfoListAsync } from "@/lib/providers";
-import type { ModelInfo } from "@/lib/types";
+import { getModelCatalogAsync } from "@/lib/providers";
+import type { ModelCatalog } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
-let cache: { models: ModelInfo[]; timestamp: number } | null = null;
+let cache: { catalog: ModelCatalog; timestamp: number } | null = null;
 const CACHE_TTL_MS = 60_000; // 1 minute
 
 export async function GET() {
   const now = Date.now();
 
-  if (cache && now - cache.timestamp < CACHE_TTL_MS) {
-    return NextResponse.json({ models: cache.models });
+  if (!cache || now - cache.timestamp >= CACHE_TTL_MS) {
+    cache = { catalog: await getModelCatalogAsync(), timestamp: now };
   }
-
-  const models = await getModelInfoListAsync();
-  cache = { models, timestamp: now };
-  return NextResponse.json({ models });
+  return NextResponse.json(cache.catalog);
 }

@@ -55,6 +55,27 @@ export interface ModelInfo {
   preferred?: boolean; // true if explicitly listed in AI_PROVIDERS models array
 }
 
+/**
+ * How much output one call to a model can be billed, as far as the server
+ * knows (client-safe). Sent beside the model list, keyed by `ModelInfo.id`,
+ * for the pre-run estimate; a seat does not carry it.
+ */
+export interface ModelOutputProfile {
+  /** The output-token limit a call to the model goes out with. */
+  outputLimit: number;
+  /** True when the model thinks and its thinking counts against `outputLimit` (Claude). */
+  thinks: boolean;
+  /** The provider entry's `effort`, when it sets one. */
+  effort?: string;
+}
+
+/** What `GET /api/providers` returns: the model list and each model's output profile. */
+export interface ModelCatalog {
+  models: ModelInfo[];
+  /** Keyed by `ModelInfo.id`. */
+  outputProfiles: Record<string, ModelOutputProfile>;
+}
+
 /** Persona definition */
 export interface Persona {
   id: string;
@@ -518,6 +539,8 @@ export interface LoadSnapshotOptions {
 export interface ArenaState {
   // Available models (fetched from server)
   availableModels: ModelInfo[];
+  /** Beside `availableModels`: how much output a call to each model can be billed, by `ModelInfo.id`. */
+  outputProfiles: Record<string, ModelOutputProfile>;
   modelsLoading: boolean;
 
   // Configuration
@@ -602,7 +625,11 @@ export interface ArenaState {
   runEndedAt: number | null;
 
   // Actions — configuration
-  setAvailableModels: (models: ModelInfo[]) => void;
+  /** The server's model list, with the output profiles it sent beside it (none: all cleared). */
+  setAvailableModels: (
+    models: ModelInfo[],
+    outputProfiles?: Record<string, ModelOutputProfile>,
+  ) => void;
   setModelsLoading: (loading: boolean) => void;
   addParticipant: (model: ModelInfo, persona: Persona, customSpec?: CustomPersonaSpec) => void;
   removeParticipant: (id: string) => void;

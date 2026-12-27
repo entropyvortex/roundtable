@@ -87,6 +87,7 @@ const freshUsageState = () => ({
 
 export const useArenaStore = create<ArenaState>((set, get) => ({
   availableModels: [],
+  outputProfiles: {},
   modelsLoading: true,
   participants: [],
   prompt: "",
@@ -139,7 +140,8 @@ export const useArenaStore = create<ArenaState>((set, get) => ({
 
   // ── Configuration ──────────────────────────────────────────
 
-  setAvailableModels: (models) => set({ availableModels: models }),
+  setAvailableModels: (models, outputProfiles = {}) =>
+    set({ availableModels: models, outputProfiles }),
   setModelsLoading: (loading) => set({ modelsLoading: loading }),
 
   addParticipant: (model, persona, customSpec) => {

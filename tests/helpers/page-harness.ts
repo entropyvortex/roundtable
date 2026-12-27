@@ -11,6 +11,7 @@ import type {
   ConsensusEvent,
   ConsensusRequest,
   ModelInfo,
+  ModelOutputProfile,
   Participant,
   TokenUsage,
 } from "@/lib/types";
@@ -78,6 +79,8 @@ export interface FakeServer {
   /** When set, GET /api/providers rejects with this error. */
   providersError: Error | null;
   models: ModelInfo[];
+  /** Sent beside the models when set, as `GET /api/providers` does. */
+  outputProfiles?: Record<string, ModelOutputProfile>;
 }
 
 /** Stub `fetch` with a fake server. By default runs stay open until the test pushes. */
@@ -94,7 +97,14 @@ export function installServer(): FakeServer {
     const url = String(input);
     if (url === "/api/providers") {
       if (server.providersError) throw server.providersError;
-      return { ok: true, status: 200, json: async () => ({ models: server.models }) };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          models: server.models,
+          ...(server.outputProfiles ? { outputProfiles: server.outputProfiles } : {}),
+        }),
+      };
     }
     if (url === "/api/consensus") {
       const req = JSON.parse(String(init?.body)) as ConsensusRequest;

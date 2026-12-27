@@ -30,7 +30,7 @@ import type {
   ConsensusEvent,
   ConsensusRequest,
   EngineType,
-  ModelInfo,
+  ModelCatalog,
   SessionSnapshot,
 } from "@/lib/types";
 
@@ -49,9 +49,9 @@ export default function HomePage() {
     fetch("/api/providers")
       .then((r) => {
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        return r.json() as Promise<{ models?: ModelInfo[] }>;
+        return r.json() as Promise<Partial<ModelCatalog>>;
       })
-      .then((data) => setAvailableModels(data.models ?? []))
+      .then((data) => setAvailableModels(data.models ?? [], data.outputProfiles ?? {}))
       .catch((err) => {
         console.error("Failed to fetch providers:", err);
         toast.error("Failed to load AI providers");
