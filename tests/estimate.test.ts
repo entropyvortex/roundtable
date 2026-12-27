@@ -3,9 +3,14 @@ import {
   estimateRun,
   formatEstimate,
   ESTIMATE_ASSUMPTIONS,
+  THINKING_BY_EFFORT,
   type EstimateOptions,
+  type OutputProfiles,
   type RunEstimate,
 } from "@/lib/estimate";
+import { CLAUDE_THINKING_MAX_TOKENS } from "@/lib/anthropic-caller";
+import { ENGINE_MAX_OUTPUT_TOKENS } from "@/lib/limits";
+import { combineEstimates, estimateSweep } from "@/lib/sweep";
 
 const p = (modelId: string) => ({ modelInfo: { modelId } });
 const mini = p("gpt-4o-mini"); // $0.15 in / $0.60 out per 1M
@@ -221,6 +226,278 @@ describe("estimateRun — pricing edge cases", () => {
   });
 });
 
+describe("estimateRun — what a call is billed, by model", () => {
+  // A seat as the store holds it: the bare id prices it, the composite id finds its profile.
+  const seat = (providerId: string, modelId: string) => ({
+    modelInfo: { id: `${providerId}:${modelId}`, modelId },
+  });
+  const fable = seat("fable", "claude-fable-5-2"); // $8 in / $40 out per 1M
+  const cheap = seat("openai", "gpt-4o-mini");
+  const fableCost = (input: number, output: number) => (input * 8 + output * 40) / 1_000_000;
+  const A = ESTIMATE_ASSUMPTIONS;
+  const LIMIT = CLAUDE_THINKING_MAX_TOKENS;
+  const thinking = (effort?: string): OutputProfiles => ({
+    "fable:claude-fable-5-2": { outputLimit: LIMIT, thinks: true, ...(effort ? { effort } : {}) },
+  });
+  const jury = opts({ engine: "blind-jury" });
+
+  it("the engine's limit is the one the estimate assumes", () => {
+    expect(A.maxOutputTokens).toBe(ENGINE_MAX_OUTPUT_TOKENS);
+  });
+
+  it("counts a model without a profile as before: the answer, at most the engine's limit", () => {
+    const plain = estimateRun([fable, cheap], jury, 400);
+    expect(plain).toEqual(estimateRun([fable, cheap], jury, 400, {}));
+    expect(plain).toEqual(
+      estimateRun([fable, cheap], jury, 400, {
+        "fable:claude-fable-5-2": { outputLimit: A.maxOutputTokens, thinks: false },
+        "someone:else": { outputLimit: LIMIT, thinks: true, effort: "max" },
+      }),
+    );
+    expect(plain.estCostUSD.low).toBeCloseTo(
+      fableCost(450, A.typicalOutputTokens) + miniCost(450, A.typicalOutputTokens),
+      10,
+    );
+    expect(plain.estCostUSD.high).toBeCloseTo(
+      fableCost(450, A.maxOutputTokens) + miniCost(450, A.maxOutputTokens),
+      10,
+    );
+    expect(plain.modelOutputs).toEqual([]);
+    expect(plain.uncountedReasoningModels).toEqual([]);
+  });
+
+  it("bills a model that thinks its thinking: typical by effort, at most its limit", () => {
+    const est = estimateRun([fable, cheap], jury, 400, thinking("max"));
+    const typical = A.typicalOutputTokens + THINKING_BY_EFFORT.max.tokens;
+    expect(est.estCostUSD.low).toBeCloseTo(
+      fableCost(450, typical) + miniCost(450, A.typicalOutputTokens),
+      10,
+    );
+    // The limit is the only bound on the bill; the other seat keeps the engine's.
+    expect(est.estCostUSD.high).toBeCloseTo(
+      fableCost(450, LIMIT) + miniCost(450, A.maxOutputTokens),
+      10,
+    );
+    expect(est.modelOutputs).toEqual([
+      {
+        modelId: "claude-fable-5-2",
+        thinks: true,
+        effort: "max",
+        typicalOutputTokens: typical,
+        outputLimit: LIMIT,
+      },
+    ]);
+  });
+
+  it("re-reads an earlier answer at the size of the answer, never of the thinking", () => {
+    // Two rounds, round 1 blind: each seat of round 2 reads n + (n-1)/2 = 2.5 answers.
+    const debate = opts({ rounds: 2, earlyStop: false });
+    const est = estimateRun([fable, fable], debate, 0, thinking("max"));
+    const read = (answer: number) => 350 + 2.5 * (answer + A.contextFramingTokens);
+    const typical = A.typicalOutputTokens + THINKING_BY_EFFORT.max.tokens;
+    expect(est.estCostUSD.low).toBeCloseTo(
+      2 * fableCost(350, typical) + 2 * fableCost(read(A.typicalOutputTokens), typical),
+      10,
+    );
+    expect(est.estCostUSD.high).toBeCloseTo(
+      2 * fableCost(350, LIMIT) + 2 * fableCost(read(A.maxOutputTokens), LIMIT),
+      10,
+    );
+  });
+
+  it("takes the thinking measured at the entry's effort; an unmeasured level errs high", () => {
+    const typicalAt = (effort?: string) =>
+      estimateRun([fable], jury, 0, thinking(effort)).modelOutputs[0].typicalOutputTokens;
+    expect(typicalAt("max")).toBe(A.typicalOutputTokens + THINKING_BY_EFFORT.max.tokens);
+    expect(typicalAt("high")).toBe(A.typicalOutputTokens + THINKING_BY_EFFORT.high.tokens);
+    expect(typicalAt("low")).toBe(A.typicalOutputTokens + THINKING_BY_EFFORT.low.tokens);
+    // Measured: low, high, max. The two levels between take the measured one above.
+    expect(THINKING_BY_EFFORT.xhigh).toEqual(THINKING_BY_EFFORT.max);
+    expect(THINKING_BY_EFFORT.medium).toEqual(THINKING_BY_EFFORT.high);
+    expect(THINKING_BY_EFFORT.low.tokens).toBeLessThan(THINKING_BY_EFFORT.high.tokens);
+    expect(THINKING_BY_EFFORT.max.tokens).toBeGreaterThan(THINKING_BY_EFFORT.high.tokens);
+    // No effort in the entry, or one this table does not know: the model's default.
+    expect(typicalAt()).toBe(typicalAt("high"));
+    expect(typicalAt("turbo")).toBe(typicalAt("high"));
+  });
+
+  it("never counts more than the limit: a small limit caps the typical figure too", () => {
+    const est = estimateRun([fable], jury, 0, {
+      "fable:claude-fable-5-2": { outputLimit: 2_000, thinks: true, effort: "max" },
+    });
+    expect(est.modelOutputs[0]).toMatchObject({ typicalOutputTokens: 2_000, outputLimit: 2_000 });
+    expect(est.estCostUSD.low).toBeCloseTo(fableCost(350, 2_000), 10);
+    expect(est.estCostUSD.high).toBeCloseTo(fableCost(350, 2_000), 10);
+  });
+
+  it("takes a provider's own output limit for a model that does not think", () => {
+    const est = estimateRun([cheap], jury, 0, {
+      "openai:gpt-4o-mini": { outputLimit: 4_000, thinks: false },
+    });
+    expect(est.estCostUSD.low).toBeCloseTo(miniCost(350, A.typicalOutputTokens), 10);
+    expect(est.estCostUSD.high).toBeCloseTo(miniCost(350, 4_000), 10);
+    expect(est.modelOutputs).toEqual([
+      {
+        modelId: "gpt-4o-mini",
+        thinks: false,
+        typicalOutputTokens: A.typicalOutputTokens,
+        outputLimit: 4_000,
+      },
+    ]);
+    expect(est.uncountedReasoningModels).toEqual([]);
+  });
+
+  it("names a model whose reasoning may be billed outside its limit, and does not count it", () => {
+    const est = estimateRun([cheap, fable], jury, 0, {
+      ...thinking("max"),
+      "openai:gpt-4o-mini": { outputLimit: A.maxOutputTokens, thinks: false, effort: "high" },
+    });
+    expect(est.uncountedReasoningModels).toEqual(["gpt-4o-mini"]);
+    expect(est.modelOutputs.map((m) => m.modelId)).toEqual(["claude-fable-5-2"]);
+    expect(est.estCostUSD.high).toBeCloseTo(
+      miniCost(350, A.maxOutputTokens) + fableCost(350, LIMIT),
+      10,
+    );
+  });
+
+  it("finds the judge's profile by its composite id, and the claims call follows the judge", () => {
+    const withJudge = opts({
+      engine: "blind-jury",
+      judgeEnabled: true,
+      judgeModelId: "fable:claude-fable-5-2",
+      extractClaimsEnabled: true,
+    });
+    const est = estimateRun([cheap, cheap], withJudge, 0, thinking("max"));
+    const answers = (answer: number) => 2 * (answer + A.contextFramingTokens);
+    expect(est.calls).toBe(4);
+    expect(est.estCostUSD.high).toBeCloseTo(
+      2 * miniCost(350, A.maxOutputTokens) +
+        fableCost(350 + answers(A.maxOutputTokens), LIMIT) + // judge
+        fableCost(350 + answers(A.maxOutputTokens), LIMIT), // claims, on the judge's model
+      10,
+    );
+    expect(est.modelOutputs.map((m) => m.modelId)).toEqual(["claude-fable-5-2"]);
+  });
+
+  it("without a judge the claims call is the first seat's model, thinking and all", () => {
+    const claims = opts({ engine: "blind-jury", extractClaimsEnabled: true });
+    const est = estimateRun([fable, cheap], claims, 0, thinking("max"));
+    const answers = 2 * (A.maxOutputTokens + A.contextFramingTokens);
+    expect(est.calls).toBe(3);
+    expect(est.estCostUSD.high).toBeCloseTo(
+      fableCost(350, LIMIT) + miniCost(350, A.maxOutputTokens) + fableCost(350 + answers, LIMIT),
+      10,
+    );
+  });
+
+  it("lists a model once however many seats and calls it has", () => {
+    const debate = opts({ rounds: 3, judgeEnabled: true, judgeModelId: "fable:claude-fable-5-2" });
+    expect(
+      estimateRun([fable, fable, cheap], debate, 0, thinking("max")).modelOutputs,
+    ).toHaveLength(1);
+  });
+
+  it("warns about the cost cap on the limit, not on the typical figure", () => {
+    // Two calls at the limit: 2 x 64,000 x $40 / 1M = $5.12 and a little input.
+    const capped = (cap: number) =>
+      estimateRun([fable, fable], opts({ engine: "blind-jury", costCapUSD: cap }), 0, {
+        ...thinking("max"),
+      });
+    expect(capped(5).exceedsCostCap).toBe(true);
+    expect(capped(5).estCostUSD.low).toBeLessThan(5);
+    expect(capped(6).exceedsCostCap).toBe(false);
+    // Counted at the engine's figures the same panel is nowhere near the cap.
+    expect(
+      estimateRun([fable, fable], opts({ engine: "blind-jury", costCapUSD: 5 })).exceedsCostCap,
+    ).toBe(false);
+  });
+
+  describe("time", () => {
+    const slow = THINKING_BY_EFFORT.max.seconds;
+    const fast = A.secondsPerCall;
+    const minutes = (seconds: number) => Math.round((seconds / 60) * 10) / 10;
+
+    it("a thinking call takes the seconds measured at its effort", () => {
+      expect(slow).toBeGreaterThan(fast);
+      expect(estimateRun([fable], jury, 0, thinking("max")).estMinutes).toBe(minutes(slow));
+      expect(estimateRun([fable], jury, 0, thinking("high")).estMinutes).toBe(
+        minutes(THINKING_BY_EFFORT.high.seconds),
+      );
+      expect(estimateRun([fable], jury, 0).estMinutes).toBe(minutes(fast));
+    });
+
+    it("a parallel group waits for its slowest call; sequential calls add up", () => {
+      const profiles = thinking("max");
+      expect(estimateRun([fable, cheap, cheap], jury, 0, profiles).estMinutes).toBe(minutes(slow));
+      // Debate, 2 rounds: round 1 at once, round 2 one seat after another.
+      const debate = opts({ rounds: 2, earlyStop: false });
+      expect(estimateRun([fable, cheap, cheap], debate, 0, profiles).estMinutes).toBe(
+        minutes(slow + (slow + fast + fast)),
+      );
+      // The judge and the claims call come after, one at a time.
+      const judged = opts({
+        engine: "blind-jury",
+        judgeEnabled: true,
+        judgeModelId: "fable:claude-fable-5-2",
+        extractClaimsEnabled: true,
+      });
+      expect(estimateRun([cheap, cheap], judged, 0, profiles).estMinutes).toBe(
+        minutes(fast + slow + slow),
+      );
+    });
+
+    it("Red team: the attacker is a seat in turn, the defenders answer at once", () => {
+      const red = opts({ engine: "adversarial", rounds: 3 });
+      const est = estimateRun([fable, cheap, cheap], red, 0, thinking("max"));
+      // Openings, then one attack round (an average seat, then the slowest), then the finals.
+      expect(est.estMinutes).toBe(minutes(slow + ((slow + fast + fast) / 3 + slow) + slow));
+    });
+
+    it("is unchanged for a panel counted at the engine's figures", () => {
+      const red = opts({ engine: "adversarial", rounds: 4 });
+      // 1 + 2 + 2 + 1 call-times of 25 s.
+      expect(estimateRun([cheap, cheap, cheap], red).estMinutes).toBe(minutes(6 * fast));
+    });
+  });
+
+  describe("the sweep", () => {
+    const options = {
+      ...base,
+      randomizeOrder: false,
+      judgeEnabled: true,
+      judgeModelId: "fable:claude-fable-5-2",
+    };
+
+    it("passes the profiles to every engine", () => {
+      const profiles = thinking("max");
+      const sweep = estimateSweep([fable, cheap], options, 200, profiles);
+      const flat = estimateSweep([fable, cheap], options, 200);
+      expect(sweep.estCostUSD.high).toBeGreaterThan(flat.estCostUSD.high * 10);
+      expect(sweep.estCostUSD.low).toBeGreaterThan(flat.estCostUSD.low);
+      expect(sweep.estMinutes).toBeGreaterThan(flat.estMinutes);
+      expect(flat.modelOutputs).toEqual([]);
+    });
+
+    it("lists a model once across the three engines", () => {
+      const sweep = estimateSweep([fable, cheap], options, 0, {
+        ...thinking("max"),
+        "openai:gpt-4o-mini": { outputLimit: A.maxOutputTokens, thinks: false, effort: "high" },
+      });
+      expect(sweep.modelOutputs.map((m) => m.modelId)).toEqual(["claude-fable-5-2"]);
+      expect(sweep.uncountedReasoningModels).toEqual(["gpt-4o-mini"]);
+    });
+
+    it("combineEstimates keeps different counts of one model apart", () => {
+      const a = estimateRun([fable], jury, 0, thinking("max"));
+      const b = estimateRun([fable], jury, 0, thinking("high"));
+      expect(combineEstimates([a, b, a]).modelOutputs).toEqual([
+        ...a.modelOutputs,
+        ...b.modelOutputs,
+      ]);
+    });
+  });
+});
+
 describe("formatEstimate", () => {
   const est = (o: Partial<RunEstimate>): RunEstimate => ({
     calls: 12,
@@ -231,6 +508,8 @@ describe("formatEstimate", () => {
     estMinutes: 3.2,
     unpricedModels: [],
     exceedsCostCap: false,
+    modelOutputs: [],
+    uncountedReasoningModels: [],
     ...o,
   });
 

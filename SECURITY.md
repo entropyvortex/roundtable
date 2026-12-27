@@ -24,7 +24,7 @@ If you're considering a public deploy, the recommended baseline is: put the app 
 
 ### 1. API keys never reach the browser
 
-Every consensus call is server-side. The browser never sees the contents of `AI_PROVIDERS`, `GROK_API_KEY`, `ANTHROPIC_API_KEY`, etc. The `/api/providers` route returns a client-safe model list with `id`, `providerName`, and `modelId` — no secrets. Keys are resolved from environment variables only when a provider call is about to be made (`lib/providers.ts:resolveApiKey`).
+Every consensus call is server-side. The browser never sees the contents of `AI_PROVIDERS`, `GROK_API_KEY`, `ANTHROPIC_API_KEY`, etc. The `/api/providers` route returns a client-safe model list with `id`, `providerName`, and `modelId` — no secrets. Beside the list it returns, for the pre-run estimate, three facts per model: the output-token limit a call goes out with, whether the model thinks, and the `effort` its provider entry sets. Those two settings are the only part of a provider entry the browser is sent besides its id, name and model ids; keys and base URLs never are. Keys are resolved from environment variables only when a provider call is about to be made (`lib/providers.ts:resolveApiKey`).
 
 ### 2. Personas are rebuilt server-side on every request
 

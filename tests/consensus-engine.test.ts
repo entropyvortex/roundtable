@@ -351,6 +351,30 @@ describe("consensus-engine", () => {
 
   // ── New feature tests ────────────────────────────────────
 
+  it("sends every seat call with the output limit the pre-run estimate assumes", async () => {
+    const { streamText } = await import("ai");
+    const { ENGINE_MAX_OUTPUT_TOKENS } = await import("@/lib/limits");
+    const { ESTIMATE_ASSUMPTIONS } = await import("@/lib/estimate");
+    (streamText as ReturnType<typeof vi.fn>).mockClear();
+
+    for (const engine of ["cvp", "blind-jury", "adversarial"] as const) {
+      await runConsensus(
+        "Test",
+        [makeParticipant("p-1"), makeParticipant("p-2", "test:test-model", 1)],
+        opts({ engine, rounds: 3, earlyStop: false, extractClaimsEnabled: false }),
+        () => {},
+      );
+    }
+
+    const calls = (streamText as ReturnType<typeof vi.fn>).mock.calls;
+    // 6 debate calls, 2 jurors, 6 Red team calls.
+    expect(calls).toHaveLength(14);
+    for (const call of calls) {
+      expect(call[0].maxOutputTokens).toBe(ENGINE_MAX_OUTPUT_TOKENS);
+    }
+    expect(ESTIMATE_ASSUMPTIONS.maxOutputTokens).toBe(ENGINE_MAX_OUTPUT_TOKENS);
+  });
+
   it("runs Round 1 in parallel when blindFirstRound is enabled", async () => {
     const { streamText } = await import("ai");
     (streamText as ReturnType<typeof vi.fn>).mockClear();

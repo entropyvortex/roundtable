@@ -43,6 +43,15 @@ describe("ArenaStore", () => {
       expect(useArenaStore.getState().availableModels).toEqual([mockModel]);
     });
 
+    it("keeps the output profiles sent beside the models, and drops them with a list that has none", () => {
+      const profiles = { [mockModel.id]: { outputLimit: 64_000, thinks: true, effort: "max" } };
+      expect(useArenaStore.getState().outputProfiles).toEqual({});
+      useArenaStore.getState().setAvailableModels([mockModel], profiles);
+      expect(useArenaStore.getState().outputProfiles).toEqual(profiles);
+      useArenaStore.getState().setAvailableModels([mockModel]);
+      expect(useArenaStore.getState().outputProfiles).toEqual({});
+    });
+
     it("sets models loading state", () => {
       useArenaStore.getState().setModelsLoading(false);
       expect(useArenaStore.getState().modelsLoading).toBe(false);

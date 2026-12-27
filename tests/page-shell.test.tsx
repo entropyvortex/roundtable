@@ -62,6 +62,25 @@ describe("HomePage — shell and providers", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
+  it("keeps the output profiles the server sends with the models, and prices the run with them", async () => {
+    const profiles = { [MODELS[0].id]: { outputLimit: 64_000, thinks: true, effort: "max" } };
+    server.outputProfiles = profiles;
+    useArenaStore.setState({ participants: SEATS, prompt: "Should we ship it?" });
+    await renderPage();
+
+    expect(useArenaStore.getState().outputProfiles).toEqual(profiles);
+    expect(screen.getByRole("tooltip", { hidden: true })).toHaveTextContent(
+      `${MODELS[0].modelId} thinks at effort max`,
+    );
+  });
+
+  it("a server that sends no profiles leaves every call at the engine's figures", async () => {
+    useArenaStore.setState({ participants: SEATS, prompt: "Should we ship it?" });
+    await renderPage();
+    expect(useArenaStore.getState().outputProfiles).toEqual({});
+    expect(screen.getByRole("tooltip", { hidden: true })).not.toHaveTextContent(/thinks/);
+  });
+
   it("reports a provider fetch failure and explains why Run is off", async () => {
     server.providersError = new TypeError("Network error");
     const spy = vi.spyOn(console, "error").mockImplementation(() => {});

@@ -9,7 +9,21 @@
 //                          with listed models marked as "preferred"
 //                          and sorted to the top. Filters to chat models.
 
-import type { ProviderCallSettings, ProviderConfig, ResolvedModel, ModelInfo } from "./types";
+import {
+  claudeModelFacts,
+  claudeOutputLimit,
+  claudeThinks,
+  factsFromListing,
+  type ClaudeModelFacts,
+} from "./anthropic-caller";
+import { ENGINE_MAX_OUTPUT_TOKENS } from "./limits";
+import type {
+  ModelCatalog,
+  ModelOutputProfile,
+  ProviderCallSettings,
+  ProviderConfig,
+  ResolvedModel,
+} from "./types";
 
 const isStrictMode = () => process.env.STRICT_MODELS?.toLowerCase() === "true";
 
@@ -131,14 +145,19 @@ function isAnthropicApi(baseUrl: string): boolean {
   }
 }
 
+/** What a provider's own model list says about its Claude models, by `provider:model`. */
+type ListedFacts = Map<string, ClaudeModelFacts>;
+
 /**
  * Fetch models from a provider's API.
- * Handles both OpenAI-compatible and Anthropic APIs.
+ * Handles both OpenAI-compatible and Anthropic APIs. Anthropic's list says
+ * what each model accepts; that is kept in `listed` when one is passed.
  */
 async function fetchModelsFromApi(
   baseUrl: string,
   apiKey: string,
   providerId: string,
+  listed?: ListedFacts,
 ): Promise<string[]> {
   try {
     const base = baseUrl.replace(/\/+$/, "");
@@ -172,18 +191,22 @@ async function fetchModelsFromApi(
     // Anthropic response format: { data: [{ id, type, display_name }] }
     // OpenAI response format:    { data: [{ id, object, ... }] }
     if (data?.data && Array.isArray(data.data)) {
-      return (data.data as ApiModel[])
-        .filter((m) => {
-          if (!m.id || typeof m.id !== "string") return false;
-          // Anthropic: filter by type if present
-          if (isAnthropic && m.type && m.type !== "model") return false;
-          // OpenAI: use API-reported type if available
-          if (!isAnthropic && m.type && m.type !== "chat") return false;
-          // Heuristic filter for all providers
-          return isChatModel(m.id);
-        })
-        .map((m) => m.id as string)
-        .sort();
+      const models = (data.data as ApiModel[]).filter((m) => {
+        if (!m.id || typeof m.id !== "string") return false;
+        // Anthropic: filter by type if present
+        if (isAnthropic && m.type && m.type !== "model") return false;
+        // OpenAI: use API-reported type if available
+        if (!isAnthropic && m.type && m.type !== "chat") return false;
+        // Heuristic filter for all providers
+        return isChatModel(m.id);
+      });
+      if (isAnthropic && listed) {
+        for (const m of models) {
+          const facts = factsFromListing(m);
+          if (facts) listed.set(`${providerId}:${m.id}`, facts);
+        }
+      }
+      return models.map((m) => m.id as string).sort();
     }
 
     return [];
@@ -203,9 +226,9 @@ async function fetchModelsFromApi(
  * In strict mode: only statically listed models.
  * In default mode: fetches from API, marks listed models as preferred.
  */
-export async function getResolvedModelsAsync(): Promise<
-  Array<ResolvedModel & { preferred: boolean }>
-> {
+export async function getResolvedModelsAsync(
+  listed?: ListedFacts,
+): Promise<Array<ResolvedModel & { preferred: boolean }>> {
   const providers = parseProviders();
   const strict = isStrictMode();
   const results: Array<ResolvedModel & { preferred: boolean }> = [];
@@ -232,7 +255,7 @@ export async function getResolvedModelsAsync(): Promise<
       }
     } else {
       // Default: fetch all from API, merge with preferred
-      const apiModels = await fetchModelsFromApi(provider.baseUrl, apiKey, provider.id);
+      const apiModels = await fetchModelsFromApi(provider.baseUrl, apiKey, provider.id, listed);
 
       // Combine: preferred first, then API-discovered (deduped)
       const seen = new Set<string>();
@@ -301,16 +324,50 @@ export function getResolvedModels(): ResolvedModel[] {
   return models;
 }
 
-/** Client-safe model list (async) */
-export async function getModelInfoListAsync(): Promise<ModelInfo[]> {
-  const resolved = await getResolvedModelsAsync();
-  return resolved.map((m) => ({
-    id: `${m.providerId}:${m.modelId}`,
-    providerId: m.providerId,
-    providerName: m.providerName,
-    modelId: m.modelId,
-    preferred: m.preferred,
-  }));
+/**
+ * The output limit a call to the model goes out with, for the pre-run
+ * estimate. A Claude model's limit follows the rule its caller applies
+ * (`claudeOutputLimit`): what the estimate prices is what is sent. Its facts
+ * come from the provider's list when that carried them, else from the lookup
+ * the caller makes before a first call. Any other provider's limit bounds the
+ * visible answer; whether it also bounds reasoning is not known here.
+ */
+async function outputProfile(
+  model: ResolvedModel,
+  listedFacts: ClaudeModelFacts | undefined,
+): Promise<ModelOutputProfile> {
+  const effort = model.effort !== undefined ? { effort: model.effort } : {};
+  if (model.api !== "anthropic") {
+    return {
+      outputLimit: model.maxOutputTokens ?? ENGINE_MAX_OUTPUT_TOKENS,
+      thinks: false,
+      ...effort,
+    };
+  }
+  const facts = listedFacts ?? (await claudeModelFacts(model).catch(() => null));
+  return {
+    outputLimit: claudeOutputLimit(model, facts, ENGINE_MAX_OUTPUT_TOKENS),
+    thinks: claudeThinks(facts),
+    ...effort,
+  };
+}
+
+/** Client-safe model list with each model's output profile (async) */
+export async function getModelCatalogAsync(): Promise<ModelCatalog> {
+  const listed: ListedFacts = new Map();
+  const resolved = await getResolvedModelsAsync(listed);
+  const ids = resolved.map((m) => `${m.providerId}:${m.modelId}`);
+  const profiles = await Promise.all(resolved.map((m, i) => outputProfile(m, listed.get(ids[i]))));
+  return {
+    models: resolved.map((m, i) => ({
+      id: ids[i],
+      providerId: m.providerId,
+      providerName: m.providerName,
+      modelId: m.modelId,
+      preferred: m.preferred,
+    })),
+    outputProfiles: Object.fromEntries(ids.map((id, i) => [id, profiles[i]])),
+  };
 }
 
 /** Find a resolved model by composite ID — works for any model */
