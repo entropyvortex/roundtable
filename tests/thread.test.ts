@@ -12,6 +12,7 @@ import {
 } from "@/lib/limits";
 import { snapshotLedgerTally } from "@/lib/red-team";
 import {
+  OMISSION_MARK,
   buildThreadContext,
   digestOf,
   fairClip,
@@ -19,10 +20,13 @@ import {
   handOverSource,
   questionWithThread,
   sanitizeThread,
+  shorten,
+  shortenBlocks,
   threadAfter,
   threadContextChars,
   turnFromSnapshot,
   turnNumber,
+  withoutDanglingEnd,
 } from "@/lib/thread";
 import type { SessionSnapshot, ThreadTurn } from "@/lib/types";
 import { FIXTURE_SNAPSHOT, FIXTURE_SNAPSHOT_JURY } from "./fixtures/snapshot";
@@ -70,9 +74,11 @@ describe("sanitizeThread", () => {
     const [only] = sanitizeThread([
       { turn: 1, question: "q".repeat(9_000), digest: "d".repeat(9_000) },
     ]);
+    // One unbroken run of characters has no better place to cut than the limit.
     expect(only.question).toHaveLength(MAX_TURN_QUESTION_CHARS);
     expect(only.digest).toHaveLength(MAX_TURN_DIGEST_CHARS);
-    expect(only.question.endsWith("…")).toBe(true);
+    expect(only.question.endsWith(` ${OMISSION_MARK}`)).toBe(true);
+    expect(only.digest.endsWith(` ${OMISSION_MARK}`)).toBe(true);
   });
 
   it("removes control characters and keeps line breaks and tabs", () => {
@@ -272,6 +278,16 @@ describe("buildThreadContext", () => {
     expect(context).toContain("[Turn 1 — what the panel concluded]\nYes, in May.");
   });
 
+  it("tells the panel what the omission mark means", () => {
+    const context = buildThreadContext([turn(1)])!;
+    expect(context).toContain(
+      `The record is shortened to fit: where ${OMISSION_MARK} stands, text was left out, so do not read a point as dropped or conceded because it is missing here.`,
+    );
+    // Said once, in the framing the server writes, before any turn.
+    expect(context.split(OMISSION_MARK)).toHaveLength(2);
+    expect(context.indexOf(OMISSION_MARK)).toBeLessThan(context.indexOf("[Turn 1"));
+  });
+
   it("labels a turn that kept only its question", () => {
     const context = buildThreadContext([turn(1, "Ship it?", ""), turn(2)])!;
     expect(context).toContain("[Turn 1 — the question; its conclusion is not included]\nShip it?");
@@ -307,6 +323,253 @@ describe("buildThreadContext", () => {
   });
 });
 
+const MARK = ` ${OMISSION_MARK}`;
+/** True when text ends a sentence, a line of a list, or with the omission mark. */
+const endsWhole = (text: string) => /[.!?…][")\]*_”’]*$/.test(text) || text.endsWith(OMISSION_MARK);
+
+describe("shorten", () => {
+  it("returns what fits as it is, trimmed", () => {
+    expect(shorten("  All of it.  ", 100)).toBe("All of it.");
+    expect(shorten("All of it.", 10)).toBe("All of it.");
+    expect(shorten("", 10)).toBe("");
+  });
+
+  it("cuts where a sentence ends, and marks that text was left out", () => {
+    const text = "The schema is shared. Rollback is not independent. A third point runs on.";
+    expect(shorten(text, 60)).toBe(`The schema is shared. Rollback is not independent.${MARK}`);
+    expect(shorten(text, 30)).toBe(`The schema is shared.${MARK}`);
+  });
+
+  it("takes a question mark, an exclamation mark and closing quotes or brackets as an end", () => {
+    expect(shorten("Is it shared? Nobody measured the graph at all.", 22)).toBe(
+      `Is it shared?${MARK}`,
+    );
+    expect(shorten('He said "no." Then the team went on regardless.', 22)).toBe(
+      `He said "no."${MARK}`,
+    );
+    expect(shorten("It held (see a1). The rest of it did not hold up.", 26)).toBe(
+      `It held (see a1).${MARK}`,
+    );
+    expect(shorten("**It held.** The rest of it did not hold up at all.", 22)).toBe(
+      `**It held.**${MARK}`,
+    );
+  });
+
+  it("does not take a decimal point or a dotted name for the end of a sentence", () => {
+    const text = "Load is 3.5 times v2.1 capacity today and nobody measured the rest of it.";
+    const out = shorten(text, 41);
+    // No sentence ends in reach: cut between two words, never inside one.
+    expect(out).toBe(`Load is 3.5 times v2.1 capacity today${MARK}`);
+  });
+
+  it("cuts at the end of a line when that is the last whole thing in reach", () => {
+    const text =
+      "- Whether the queue is a symptom\n- Whether canaries recover the benefit of a split";
+    expect(shorten(text, 50)).toBe(`- Whether the queue is a symptom${MARK}`);
+  });
+
+  it("falls back to a gap between words when the only sentence end is too early", () => {
+    const text = `No. ${"word ".repeat(60)}`;
+    const out = shorten(text, 100);
+    expect(out.endsWith(`word${MARK}`)).toBe(true);
+    expect(out.length).toBeGreaterThan(90);
+    expect(out.length).toBeLessThanOrEqual(100);
+  });
+
+  it("cuts one unbroken run of characters at the limit itself", () => {
+    const out = shorten("x".repeat(500), 100);
+    expect(out).toBe(`${"x".repeat(96)}${MARK}`);
+    expect(out).toHaveLength(100);
+  });
+
+  it("never returns more than it is given room for, down to nothing", () => {
+    const text =
+      "One sentence here. Another, longer sentence follows it.\nThen a line. And more words";
+    for (let max = -2; max <= text.length + 2; max++) {
+      const out = shorten(text, max);
+      expect(out.length, `max ${max}`).toBeLessThanOrEqual(Math.max(0, max));
+      if (max >= text.length) expect(out).toBe(text);
+      else if (out !== "") expect(out.endsWith(OMISSION_MARK), `max ${max}: ${out}`).toBe(true);
+    }
+    expect(shorten(text, 2)).toBe("");
+    expect(shorten(text, 3)).toBe(OMISSION_MARK);
+    expect(shorten(text, 4)).toBe(OMISSION_MARK);
+  });
+
+  it("changes nothing on a second pass", () => {
+    const text = `First point. Second point is here. ${"More words follow. ".repeat(40)}`;
+    for (const max of [5, 20, 33, 64, 200, 733, 5000]) {
+      const once = shorten(text, max);
+      expect(shorten(once, max)).toBe(once);
+    }
+  });
+
+  it("takes time in step with the room, whatever the text", () => {
+    const hostile = [
+      `${'."'.repeat(400_000)}`,
+      `${". ".repeat(400_000)}`,
+      `${"\n".repeat(800_000)}x`,
+      `${"a".repeat(800_000)}`,
+      `${"a ".repeat(400_000)}`,
+    ];
+    const started = performance.now();
+    for (const text of hostile) {
+      for (const max of [300, 1_500, 4_000]) {
+        expect(shorten(text, max).length).toBeLessThanOrEqual(max);
+      }
+    }
+    expect(performance.now() - started).toBeLessThan(1_000);
+  });
+});
+
+describe("withoutDanglingEnd", () => {
+  it("leaves text that ends a sentence as it is", () => {
+    expect(withoutDanglingEnd("One. Two.")).toBe("One. Two.");
+    expect(withoutDanglingEnd('He said "no."  \n')).toBe('He said "no."');
+    expect(withoutDanglingEnd("Is it so?")).toBe("Is it so?");
+    expect(withoutDanglingEnd("")).toBe("");
+  });
+
+  it("drops the half sentence a cut left, and marks the place", () => {
+    expect(withoutDanglingEnd("The queue is long. Flags and canaries cover behavior, not")).toBe(
+      `The queue is long.${MARK}`,
+    );
+  });
+
+  it("drops a half-written list item whole", () => {
+    expect(withoutDanglingEnd("- First dispute.\n- Second dispute, cut in the mid")).toBe(
+      `- First dispute.${MARK}`,
+    );
+    expect(withoutDanglingEnd("- First dispute\n- Second dispute, cut in the mid")).toBe(
+      `- First dispute${MARK}`,
+    );
+  });
+
+  it("keeps a fragment that is all there is, marked", () => {
+    expect(withoutDanglingEnd("Flags and canaries cover behavior, not")).toBe(
+      `Flags and canaries cover behavior, not${MARK}`,
+    );
+  });
+});
+
+describe("shortenBlocks", () => {
+  const seat = (name: string, n: number) =>
+    `**${name}:** ${`This seat holds reservation number ${n} and explains it at length. `.repeat(8).trim()}`;
+  const minority = [
+    seat("Risk Analyst", 1),
+    seat("Optimistic Futurist", 2),
+    seat("Engineer", 3),
+  ].join("\n\n");
+
+  it("returns a section that fits as it is", () => {
+    expect(shortenBlocks(` ${minority} `, minority.length)).toBe(minority);
+    expect(shortenBlocks("Short.", 100)).toBe("Short.");
+    expect(shortenBlocks(minority, 0)).toBe("");
+  });
+
+  it("keeps the opening of every paragraph: no seat's reservation vanishes", () => {
+    const out = shortenBlocks(minority, 700);
+    expect(out.length).toBeLessThanOrEqual(700);
+    const blocks = out.split("\n\n");
+    expect(blocks).toHaveLength(3);
+    expect(blocks[0].startsWith("**Risk Analyst:** This seat holds reservation number 1")).toBe(
+      true,
+    );
+    expect(blocks[1].startsWith("**Optimistic Futurist:** This seat holds reservation")).toBe(true);
+    expect(blocks[2].startsWith("**Engineer:** This seat holds reservation number 3")).toBe(true);
+    // Each ends where a sentence ends, with the mark.
+    for (const block of blocks) expect(block.endsWith(`at length.${MARK}`)).toBe(true);
+    // A cut from the top at the same size would have lost the last seat.
+    expect(minority.slice(0, 700)).not.toContain("Engineer");
+  });
+
+  it("treats each list item as a block, and keeps the line breaks between them", () => {
+    const item = (n: number) =>
+      `- **Dispute ${n}.** ${`Seats disagree about point ${n} and say why. `.repeat(6).trim()}`;
+    const list = [item(1), item(2), item(3), item(4)].join("\n");
+    const out = shortenBlocks(list, 640);
+    const lines = out.split("\n");
+    expect(lines).toHaveLength(4);
+    lines.forEach((line, i) => {
+      expect(line.startsWith(`- **Dispute ${i + 1}.** Seats disagree`)).toBe(true);
+      expect(line.endsWith(`say why.${MARK}`)).toBe(true);
+    });
+    // Numbered items too; an emphasised paragraph is not an item.
+    const numbered = shortenBlocks(
+      `1. ${"Alpha point. ".repeat(30)}\n2) ${"Beta point. ".repeat(30)}`,
+      300,
+    );
+    expect(numbered.split("\n")).toHaveLength(2);
+    expect(numbered).toContain("\n2) Beta point.");
+    const emphasised = `**Bold** start. ${"More. ".repeat(40)}\n*and* a second line. ${"More. ".repeat(40)}`;
+    expect(shortenBlocks(emphasised, 200).split("\n")).toHaveLength(1);
+  });
+
+  it("leaves short blocks whole and lets the long ones share the rest", () => {
+    const text = `Short one.\n\n${seat("Risk Analyst", 1)}\n\nAlso short.\n\n${seat("Engineer", 3)}`;
+    const out = shortenBlocks(text, 600);
+    expect(out.length).toBeLessThanOrEqual(600);
+    const blocks = out.split("\n\n");
+    expect(blocks[0]).toBe("Short one.");
+    expect(blocks[2]).toBe("Also short.");
+    expect(blocks[1].length).toBeGreaterThan(200);
+    expect(blocks[3].length).toBeGreaterThan(200);
+  });
+
+  it("keeps fewer blocks, and says so, when each would be left with a scrap", () => {
+    const items = Array.from(
+      { length: 40 },
+      (_, i) => `- Item ${i + 1}: ${`a claim that takes some room to state. `.repeat(5).trim()}`,
+    );
+    const out = shortenBlocks(items.join("\n"), 600);
+    expect(out.length).toBeLessThanOrEqual(600);
+    const lines = out.split("\n");
+    // The last line stands for the items left out.
+    expect(lines.at(-1)).toBe(OMISSION_MARK);
+    const kept = lines.slice(0, -1);
+    expect(kept.length).toBeGreaterThanOrEqual(2);
+    expect(kept.length).toBeLessThanOrEqual(5);
+    kept.forEach((line, i) => {
+      expect(line.startsWith(`- Item ${i + 1}: a claim`)).toBe(true);
+      expect(line.length).toBeGreaterThanOrEqual(100);
+    });
+    expect(out).not.toContain("Item 40");
+  });
+
+  it("is the plain cut for a section of one block, and when there is room for next to nothing", () => {
+    const one = "word ".repeat(400).trim();
+    expect(shortenBlocks(one, 300)).toBe(shorten(one, 300));
+    // No room for one block and the line that stands for the rest.
+    expect(shortenBlocks(minority, 6)).toBe(shorten(minority, 6));
+    expect(shortenBlocks(minority, 4)).toBe(OMISSION_MARK);
+    expect(shortenBlocks(minority, 2)).toBe("");
+  });
+
+  it("never returns more than it is given room for, and never a half sentence", () => {
+    const text = `${minority}\n\n- First open point, stated in a sentence.\n- Second open point, also a sentence.\n\nA closing paragraph. It has two sentences.`;
+    for (let max = -1; max <= text.length + 1; max += 7) {
+      const out = shortenBlocks(text, max);
+      expect(out.length, `max ${max}`).toBeLessThanOrEqual(Math.max(0, max));
+      for (const block of out.split("\n").filter((b) => b.trim() !== "")) {
+        expect(endsWhole(block), `max ${max}: ${block}`).toBe(true);
+      }
+    }
+  });
+
+  it("handles an enormous section in time in step with its length", () => {
+    const enormous = Array.from(
+      { length: 20_000 },
+      (_, i) => `- Item ${i} of a very long list.`,
+    ).join("\n");
+    const started = performance.now();
+    const out = shortenBlocks(enormous, 1_000);
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(out.length).toBeLessThanOrEqual(1_000);
+    expect(out.startsWith("- Item 0 of a very long list.")).toBe(true);
+    expect(out.endsWith(`\n${OMISSION_MARK}`)).toBe(true);
+  });
+});
+
 describe("fairClip", () => {
   it("leaves parts alone when they fit", () => {
     expect(fairClip(["one", " two "], 100)).toEqual(["one", "two"]);
@@ -319,7 +582,7 @@ describe("fairClip", () => {
     // An equal split would have given each 100; the long parts got more.
     expect(long.length).toBeGreaterThan(140);
     expect(longer.length).toBeGreaterThan(140);
-    expect(long.endsWith("…")).toBe(true);
+    expect(long.endsWith(` ${OMISSION_MARK}`)).toBe(true);
   });
 
   it("never returns more than the budget, down to nothing", () => {
@@ -482,6 +745,157 @@ describe("digestOf", () => {
       })),
     };
     expect(digestOf(noJudge).length).toBeLessThanOrEqual(MAX_TURN_DIGEST_CHARS);
+  });
+
+  it("hands over every seat's reservation and every dispute of a long synthesis", () => {
+    const sentence = (who: string, n: number) =>
+      `${who} keeps reservation ${n} and gives the reason for it.`;
+    const para = (who: string) =>
+      `**${who}:** ${Array.from({ length: 12 }, (_, i) => sentence(who, i + 1)).join(" ")}`;
+    const seats = ["Risk Analyst", "Optimistic Futurist", "First-Principles Engineer"];
+    const disputes = Array.from(
+      { length: 6 },
+      (_, i) =>
+        `- **Dispute ${i + 1}.** ${"The seats disagree and each says why. ".repeat(5).trim()}`,
+    );
+    const long: SessionSnapshot = {
+      ...RED_TEAM_SNAPSHOT,
+      judge: {
+        ...RED_TEAM_SNAPSHOT.judge!,
+        stressVerdict: "Both attacks partly landed. ".repeat(40).trim(),
+        majorityPosition: "All three seats hold the same line for now. ".repeat(40).trim(),
+        minorityPositions: seats.map(para).join("\n\n"),
+        unresolvedDisputes: disputes.join("\n"),
+      },
+    };
+    const digest = digestOf(long);
+    expect(digest.length).toBeLessThanOrEqual(MAX_TURN_DIGEST_CHARS);
+    for (const who of seats) expect(digest).toContain(`**${who}:** ${who} keeps reservation 1`);
+    for (let i = 1; i <= 6; i++) expect(digest).toContain(`- **Dispute ${i}.** The seats disagree`);
+    // Nothing handed over stops in the middle of a sentence.
+    const body = digest.slice(digest.indexOf("The judge's synthesis:"));
+    for (const line of body.split("\n").filter((l) => l.trim() !== "" && !l.endsWith(":"))) {
+      expect(endsWhole(line), line).toBe(true);
+    }
+    // And it survives the server's own clean-up unchanged.
+    expect(sanitizeThread([{ turn: 1, question: "Q?", digest }])[0].digest).toBe(digest);
+  });
+
+  it("ends each seat's final position where a sentence ends when there is no judge", () => {
+    const long = "This seat states its position in a full sentence. ".repeat(200);
+    const noJudge: SessionSnapshot = {
+      ...FIXTURE_SNAPSHOT,
+      judge: null,
+      rounds: FIXTURE_SNAPSHOT.rounds.map((r) => ({
+        ...r,
+        responses: r.responses.map((a) => ({ ...a, content: `${long}\nCONFIDENCE: 70` })),
+      })),
+    };
+    const digest = digestOf(noJudge);
+    expect(digest.length).toBeLessThanOrEqual(MAX_TURN_DIGEST_CHARS);
+    const positions = digest.split("\n\n").slice(2);
+    expect(positions.length).toBe(FIXTURE_SNAPSHOT.participants.length);
+    for (const p of positions) expect(p.endsWith(`in a full sentence.${MARK}`)).toBe(true);
+  });
+
+  describe("a synthesis the provider cut at the output limit", () => {
+    const cut = (over: Record<string, unknown>): SessionSnapshot =>
+      ({
+        ...FIXTURE_SNAPSHOT,
+        judge: {
+          ...FIXTURE_SNAPSHOT.judge!,
+          content:
+            "## Majority Position\nM.\n\n## Minority Positions\nN.\n\n## Unresolved Disputes\n- A.\n- B is cut, not",
+          majorityPosition: "The seats agree. They give two reasons.",
+          minorityPositions: "One seat adds a condition.",
+          unresolvedDisputes: "- Whether A holds.\n- Whether B is cut, not",
+          cutOff: true,
+          ...over,
+        },
+      }) as SessionSnapshot;
+
+    it("is announced, and its half sentence is not handed over", () => {
+      const digest = digestOf(cut({}));
+      expect(digest).toContain(
+        "The judge's synthesis (the judge ran out of room while writing it, so its end is missing):",
+      );
+      expect(digest).toContain(`Unresolved disputes:\n- Whether A holds.${MARK}`);
+      expect(digest).not.toContain("is cut, not");
+      // Only the last section written is touched.
+      expect(digest).toContain("Majority position:\nThe seats agree. They give two reasons.");
+      expect(digest).toContain("Minority positions:\nOne seat adds a condition.");
+      expect(handOverSource(cut({}))).toBe("judge");
+    });
+
+    it("cuts the last section that has text, whichever it is", () => {
+      const digest = digestOf(
+        cut({
+          unresolvedDisputes: "",
+          minorityPositions: "One seat adds a condition, namely that",
+        }),
+      );
+      expect(digest).toContain(
+        `Minority positions:\nOne seat adds a condition, namely that${MARK}`,
+      );
+      const two = digestOf(
+        cut({
+          unresolvedDisputes: "",
+          minorityPositions: "One seat dissents. A second seat adds that",
+        }),
+      );
+      expect(two).toContain(`Minority positions:\nOne seat dissents.${MARK}`);
+      expect(two).toContain("Majority position:\nThe seats agree. They give two reasons.");
+    });
+
+    it("leaves the sections whole when the cut came after them, in the closing section", () => {
+      const digest = digestOf(
+        cut({
+          content: "## Unresolved Disputes\n- A.\n- B\n\n## Synthesis Confidence\n8",
+          unresolvedDisputes: "- Whether A holds.\n- Whether B holds",
+        }),
+      );
+      expect(digest).toContain("ran out of room");
+      expect(digest).toContain("Unresolved disputes:\n- Whether A holds.\n- Whether B holds");
+      expect(digest).not.toContain(OMISSION_MARK);
+    });
+
+    it("says the same of a cut synthesis that has no sections", () => {
+      const digest = digestOf(
+        cut({
+          content: "The panel agreed on the first point. On the second it was",
+          majorityPosition: "",
+          minorityPositions: "",
+          unresolvedDisputes: "",
+        }),
+      );
+      expect(digest).toContain(
+        "so its end is missing):\nThe panel agreed on the first point." + MARK,
+      );
+      expect(digest).not.toContain("On the second it was");
+    });
+
+    it("trusts the flag only when it is exactly true: a record is a client's text", () => {
+      for (const flag of ["true", 1, {}, null, undefined, false]) {
+        const digest = digestOf(cut({ cutOff: flag }));
+        expect(digest).toContain("The judge's synthesis:\n");
+        expect(digest).not.toContain("ran out of room");
+        expect(digest).toContain("- Whether B is cut, not");
+      }
+    });
+
+    it("stays within the limit and survives the server's clean-up unchanged", () => {
+      const long = "A full sentence that takes up some room. ".repeat(200);
+      const digest = digestOf(
+        cut({
+          majorityPosition: long,
+          minorityPositions: long,
+          unresolvedDisputes: `${long}and a half`,
+        }),
+      );
+      expect(digest.length).toBeLessThanOrEqual(MAX_TURN_DIGEST_CHARS);
+      expect(digest).not.toContain("and a half");
+      expect(sanitizeThread([{ turn: 1, question: "Q?", digest }])[0].digest).toBe(digest);
+    });
   });
 
   it("does not throw on a damaged record", () => {

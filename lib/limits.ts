@@ -25,6 +25,18 @@ export const MAX_COST_CAP_USD = 50;
  */
 export const ENGINE_MAX_OUTPUT_TOKENS = 1_500;
 
+/**
+ * Words a judge's synthesis may run to. The judge's call goes out with the
+ * engine's output limit like any other, and a synthesis that reaches it stops
+ * mid-sentence, before its confidence line. 650 words fit that limit with
+ * room to spare at about two tokens a word, the worst rate the Red team
+ * budgets are sized for (the arithmetic is in tests/judge-cut-off.test.ts).
+ */
+export const JUDGE_WORD_BUDGET = 650;
+
+/** The length rule both judge prompts state. */
+export const JUDGE_LENGTH_RULE = `Stay under ${JUDGE_WORD_BUDGET} words in all, so that every section and the confidence line fit: a longer synthesis is cut off before its last lines.`;
+
 /** Compare attempts: candidates per run (`/api/adjudicate`). */
 export const MIN_ATTEMPTS = 2;
 export const MAX_ATTEMPTS = 6;

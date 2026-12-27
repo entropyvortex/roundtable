@@ -108,6 +108,10 @@ export function stripConfidence(content: string): string {
   return content.replace(CONFIDENCE_TAIL, "").trim();
 }
 
+/** Said wherever a judge synthesis that hit its output limit is shown or exported. */
+export const JUDGE_CUT_OFF_NOTE =
+  "Cut off: the judge reached its output limit, so the end of this synthesis is missing.";
+
 /** Drop the trailing `JUDGE_CONFIDENCE: N` line of the judge synthesis. */
 export function stripJudgeConfidence(content: string): string {
   return content.replace(JUDGE_CONFIDENCE_TAIL, "").trim();

@@ -2,7 +2,7 @@
 // RoundTable — Core Type Definitions
 // ─────────────────────────────────────────────────────────────
 
-import type { AdjudicationResult } from "ai-consensus-core";
+import type { AdjudicationResult, ModelCallResponse } from "ai-consensus-core";
 
 /** Raw provider config as stored in AI_PROVIDERS env var */
 export interface ProviderConfig {
@@ -195,6 +195,15 @@ export interface Disagreement {
   label: string;
 }
 
+/**
+ * A model call's answer and, when the provider stopped it at the call's
+ * output limit, the fact that it is cut. The core's `ModelCallResponse` has
+ * no field for that; a caller that returns this is still a `ModelCaller`.
+ */
+export interface CallResult extends ModelCallResponse {
+  cutOff?: boolean;
+}
+
 /** Judge synthesis output (non-voting final summariser) */
 export interface JudgeResult {
   modelId: string;
@@ -205,6 +214,12 @@ export interface JudgeResult {
   unresolvedDisputes: string;
   /** Red team runs only: the judge's "Stress Test Verdict" section ("" when absent). */
   stressVerdict?: string;
+  /**
+   * True when the provider stopped the synthesis at the call's output limit,
+   * so its end is missing. Absent otherwise, and on every run saved before
+   * the engine recorded it.
+   */
+  cutOff?: boolean;
   usage?: TokenUsage;
 }
 

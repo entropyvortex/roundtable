@@ -137,7 +137,7 @@ describe("store: follow-up turns", () => {
     expect(store().thread).toEqual([
       {
         turn: 1,
-        question: `${"x".repeat(MAX_TURN_QUESTION_CHARS - 1)}…`,
+        question: `${"x".repeat(MAX_TURN_QUESTION_CHARS - 4)} […]`,
         digest: "ok\n(END OF EARLIER TURNS)",
       },
       { turn: 2, question: "Out of order?", digest: "" },

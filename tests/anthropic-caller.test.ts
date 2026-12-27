@@ -469,8 +469,14 @@ describe("callClaude", () => {
       'The 2000-token output limit was used up before the answer began. Thinking counts against it: raise "maxOutputTokens" or lower "effort" for this provider',
     );
 
+    // The limit was reached after the answer began: its text is kept, and marked as cut.
     sdk.state.events = [text("Half an ans")];
-    expect((await callClaude(model(), req())).content).toBe("Half an ans");
+    const cut = await callClaude(model(), req());
+    expect(cut.content).toBe("Half an ans");
+    expect(cut.cutOff).toBe(true);
+
+    sdk.state.final = final({ stop_reason: "end_turn" });
+    expect(await callClaude(model(), req())).not.toHaveProperty("cutOff");
   });
 
   it("gives the provider's own message and status for an API error", async () => {

@@ -11,9 +11,9 @@
 // once the verdict is complete, not on every frame.
 
 import { useState } from "react";
-import { Loader2 } from "lucide-react";
+import { AlertTriangle, Loader2 } from "lucide-react";
 import { useArenaStore } from "@/lib/store";
-import { stripJudgeConfidence } from "@/lib/format";
+import { JUDGE_CUT_OFF_NOTE, stripJudgeConfidence } from "@/lib/format";
 import { cn } from "@/components/ui";
 import Markdown from "./Markdown";
 import { BriefSection } from "./run/BriefSection";
@@ -55,6 +55,12 @@ export default function JudgeCard() {
         ) : undefined
       }
     >
+      {!running && judge?.cutOff === true && (
+        <p role="note" className="flex items-start gap-1.5 text-[13px] text-warning">
+          <AlertTriangle aria-hidden className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          {JUDGE_CUT_OFF_NOTE}
+        </p>
+      )}
       {structured && judge ? (
         <>
           <div className="space-y-4">

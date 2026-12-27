@@ -19,6 +19,7 @@ import {
   stripRoundMarkers,
   summarizeLedger,
 } from "./red-team";
+import { JUDGE_CUT_OFF_NOTE } from "./format";
 import { sanitizeThread, turnNumber } from "./thread";
 import type { AttackLedger, Participant, RoundResponse, SessionSnapshot } from "./types";
 
@@ -115,6 +116,7 @@ export function snapshotToMarkdown(snapshot: SessionSnapshot): string {
 
   if (snapshot.judge) {
     lines.push(`## Judge Synthesis — ${snapshot.judge.providerName} / ${snapshot.judge.modelId}`);
+    if (snapshot.judge.cutOff === true) lines.push(`> ${JUDGE_CUT_OFF_NOTE}`, "");
     lines.push(snapshot.judge.content);
     lines.push("");
   }

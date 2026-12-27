@@ -21,11 +21,11 @@
 
 import { createOpenAI } from "@ai-sdk/openai";
 import { streamText } from "ai";
-import type { ModelCaller, ModelCallRequest, ModelCallResponse } from "ai-consensus-core";
+import type { ModelCallRequest } from "ai-consensus-core";
 import { callClaude } from "./anthropic-caller";
 import { findResolvedModel } from "./providers";
 import { estimateUsageFromText } from "./pricing";
-import type { ResolvedModel } from "./types";
+import type { CallResult, ResolvedModel } from "./types";
 
 /** Maps an engine participant id (or "judge") to a composite `provider:model` id. */
 export type ModelRoute = (participantId: string) => string | undefined;
@@ -100,11 +100,24 @@ function isAbortError(err: unknown): boolean {
  */
 export const OPENAI_COMPATIBLE_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh"];
 
+/**
+ * Why a chat-completions stream ended, as the SDK reports it: "length"
+ * when the provider stopped the answer at the output limit. A stream that
+ * does not say (or fails while saying) counts as not cut.
+ */
+async function stoppedAtLimit(result: { finishReason?: unknown }): Promise<boolean> {
+  try {
+    return (await (result.finishReason as PromiseLike<unknown> | unknown)) === "length";
+  } catch {
+    return false;
+  }
+}
+
 /** One call to an OpenAI-compatible chat endpoint through the Vercel AI SDK. */
 async function callOpenAICompatible(
   resolved: ResolvedModel,
   req: ModelCallRequest,
-): Promise<ModelCallResponse> {
+): Promise<CallResult> {
   if (resolved.effort !== undefined && !OPENAI_COMPATIBLE_EFFORTS.includes(resolved.effort)) {
     throw new Error(
       `effort "${resolved.effort}" cannot be sent to an OpenAI-compatible provider: use ${OPENAI_COMPATIBLE_EFFORTS.join(", ")}`,
@@ -159,12 +172,19 @@ async function callOpenAICompatible(
       outputTokens: usage.outputTokens,
       totalTokens: usage.totalTokens,
     },
+    ...((await stoppedAtLimit(awaited as { finishReason?: unknown })) ? { cutOff: true } : {}),
   };
 }
 
-/** Build a ModelCaller that reaches each model through its provider's API. */
-export function createVercelCaller(route: ModelRoute): ModelCaller {
-  return async (req): Promise<ModelCallResponse> => {
+/**
+ * Build a ModelCaller that reaches each model through its provider's API.
+ * Its answers also say when the provider cut them at the output limit
+ * (`CallResult.cutOff`), which the core's own type has no field for.
+ */
+export function createVercelCaller(
+  route: ModelRoute,
+): (req: ModelCallRequest) => Promise<CallResult> {
+  return async (req): Promise<CallResult> => {
     const compositeId = route(req.participantId);
     const resolved = compositeId ? findResolvedModel(compositeId) : undefined;
     if (!resolved) {
