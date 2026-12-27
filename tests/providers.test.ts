@@ -1,11 +1,26 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import {
+import type { ClaudeModelFacts } from "@/lib/anthropic-caller";
+import type { ResolvedModel } from "@/lib/types";
+
+// The lookup a Claude model's caller makes before a first call. Mocked: no
+// test here reaches Anthropic.
+const lookup = vi.hoisted(() => ({
+  facts: vi.fn<(model: { modelId: string }) => Promise<unknown>>(),
+}));
+vi.mock("@/lib/anthropic-caller", async (original) => ({
+  ...(await original<typeof import("@/lib/anthropic-caller")>()),
+  claudeModelFacts: lookup.facts,
+}));
+
+const {
   callSettings,
   getResolvedModels,
   getResolvedModelsAsync,
-  getModelInfoListAsync,
+  getModelCatalogAsync,
   findResolvedModel,
-} from "@/lib/providers";
+} = await import("@/lib/providers");
+const { CLAUDE_THINKING_MAX_TOKENS, buildClaudeRequest } = await import("@/lib/anthropic-caller");
+const { ENGINE_MAX_OUTPUT_TOKENS } = await import("@/lib/limits");
 
 const PROVIDERS_JSON = JSON.stringify([
   {
@@ -30,6 +45,7 @@ describe("providers", () => {
   beforeEach(() => {
     process.env = { ...originalEnv };
     vi.restoreAllMocks();
+    lookup.facts.mockReset().mockResolvedValue(null);
   });
 
   afterEach(() => {
@@ -269,18 +285,193 @@ describe("providers", () => {
     });
   });
 
-  describe("getModelInfoListAsync", () => {
+  describe("getModelCatalogAsync", () => {
     it("returns client-safe model info with preferred flags", async () => {
       process.env.AI_PROVIDERS = PROVIDERS_JSON;
       process.env.GROK_API_KEY = "key";
       process.env.STRICT_MODELS = "true";
 
-      const models = await getModelInfoListAsync();
+      const { models } = await getModelCatalogAsync();
       expect(models).toHaveLength(2);
       expect(models[0].id).toBe("grok:grok-3");
       expect(models[0].preferred).toBe(true);
       // No apiKey exposed
       expect((models[0] as unknown as Record<string, unknown>)["apiKey"]).toBeUndefined();
+    });
+  });
+
+  describe("output profiles, for the pre-run estimate", () => {
+    const claude = (over: Record<string, unknown> = {}) => ({
+      id: "claude",
+      name: "Claude",
+      baseUrl: "https://api.anthropic.com/v1",
+      apiKey: "secret-claude-key",
+      models: ["claude-fable-5-2"],
+      ...over,
+    });
+    const thinks: ClaudeModelFacts = {
+      maxTokens: 128_000,
+      adaptiveThinking: true,
+      efforts: ["low", "medium", "high", "xhigh", "max"],
+    };
+    const plain: ClaudeModelFacts = { maxTokens: 64_000, adaptiveThinking: false, efforts: [] };
+    /** A Models API list entry, as Anthropic's list returns it. */
+    const listed = (id: string, maxTokens: number, adaptive: boolean) => ({
+      id,
+      type: "model",
+      max_tokens: maxTokens,
+      capabilities: {
+        effort: { supported: false },
+        thinking: { supported: true, types: { adaptive: { supported: adaptive } } },
+      },
+    });
+    const listing = (...data: unknown[]) =>
+      vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ data }) });
+
+    it("any other provider: its own limit or the engine's, no thinking, its effort", async () => {
+      process.env.STRICT_MODELS = "true";
+      process.env.AI_PROVIDERS = JSON.stringify([
+        { id: "grok", name: "Grok", baseUrl: "https://api.x.ai/v1", apiKey: "k", models: ["a"] },
+        {
+          id: "big",
+          name: "Big",
+          baseUrl: "https://example.test/v1",
+          apiKey: "k",
+          models: ["b"],
+          effort: "High",
+          maxOutputTokens: 8000,
+        },
+      ]);
+      const { outputProfiles } = await getModelCatalogAsync();
+      expect(outputProfiles).toEqual({
+        "grok:a": { outputLimit: ENGINE_MAX_OUTPUT_TOKENS, thinks: false },
+        "big:b": { outputLimit: 8000, thinks: false, effort: "high" },
+      });
+      expect(lookup.facts).not.toHaveBeenCalled();
+    });
+
+    it("a Claude model takes its facts from the provider's list, at no extra request", async () => {
+      process.env.AI_PROVIDERS = JSON.stringify([claude({ effort: "max" })]);
+      global.fetch = listing(
+        listed("claude-fable-5-2", 128_000, true),
+        listed("claude-haiku-4-5-20251001", 64_000, false),
+        { id: "claude-listed-by-id-only", type: "model" },
+      );
+      lookup.facts.mockImplementation(async (m) =>
+        m.modelId === "claude-listed-by-id-only" ? thinks : null,
+      );
+
+      const { models, outputProfiles } = await getModelCatalogAsync();
+      expect(models.map((m) => m.id)).toEqual(Object.keys(outputProfiles));
+      expect(outputProfiles).toEqual({
+        // Thinks: room for the thinking and the answer.
+        "claude:claude-fable-5-2": {
+          outputLimit: CLAUDE_THINKING_MAX_TOKENS,
+          thinks: true,
+          effort: "max",
+        },
+        // Does not think: the engine's limit for an answer, and no effort, so
+        // the estimate does not list it as reasoning outside its limit.
+        "claude:claude-haiku-4-5-20251001": {
+          outputLimit: ENGINE_MAX_OUTPUT_TOKENS,
+          thinks: false,
+        },
+        // The list said nothing about it: looked up as its caller would.
+        "claude:claude-listed-by-id-only": {
+          outputLimit: CLAUDE_THINKING_MAX_TOKENS,
+          thinks: true,
+          effort: "max",
+        },
+      });
+      expect(lookup.facts).toHaveBeenCalledTimes(1);
+      expect(lookup.facts.mock.calls[0][0]).toMatchObject({ modelId: "claude-listed-by-id-only" });
+    });
+
+    it("in strict mode, with no list to read, each listed Claude model is looked up", async () => {
+      process.env.STRICT_MODELS = "true";
+      process.env.AI_PROVIDERS = JSON.stringify([
+        claude({ models: ["claude-fable-5-2", "claude-haiku-4-5-20251001"] }),
+      ]);
+      lookup.facts.mockImplementation(async (m) =>
+        m.modelId === "claude-fable-5-2" ? thinks : plain,
+      );
+      expect((await getModelCatalogAsync()).outputProfiles).toEqual({
+        "claude:claude-fable-5-2": { outputLimit: CLAUDE_THINKING_MAX_TOKENS, thinks: true },
+        "claude:claude-haiku-4-5-20251001": {
+          outputLimit: ENGINE_MAX_OUTPUT_TOKENS,
+          thinks: false,
+        },
+      });
+      expect(lookup.facts).toHaveBeenCalledTimes(2);
+      expect(lookup.facts.mock.calls[0][0]).toMatchObject({
+        modelId: "claude-fable-5-2",
+        baseUrl: "https://api.anthropic.com/v1",
+        apiKey: "secret-claude-key",
+      });
+    });
+
+    it("a lookup that fails counts the model as thinking, like its caller, and never fails the list", async () => {
+      process.env.STRICT_MODELS = "true";
+      process.env.AI_PROVIDERS = JSON.stringify([claude({ models: ["unknown-a", "unknown-b"] })]);
+      lookup.facts.mockResolvedValueOnce(null).mockRejectedValueOnce(new Error("no route to host"));
+      const { models, outputProfiles } = await getModelCatalogAsync();
+      expect(models).toHaveLength(2);
+      expect(outputProfiles).toEqual({
+        "claude:unknown-a": { outputLimit: CLAUDE_THINKING_MAX_TOKENS, thinks: true },
+        "claude:unknown-b": { outputLimit: CLAUDE_THINKING_MAX_TOKENS, thinks: true },
+      });
+    });
+
+    it("the provider entry's limit wins, and the model's own maximum caps it", async () => {
+      process.env.STRICT_MODELS = "true";
+      lookup.facts.mockResolvedValue(thinks);
+      process.env.AI_PROVIDERS = JSON.stringify([claude({ maxOutputTokens: 8000 })]);
+      expect((await getModelCatalogAsync()).outputProfiles["claude:claude-fable-5-2"]).toEqual({
+        outputLimit: 8000,
+        thinks: true,
+      });
+      process.env.AI_PROVIDERS = JSON.stringify([claude({ maxOutputTokens: 500_000 })]);
+      expect(
+        (await getModelCatalogAsync()).outputProfiles["claude:claude-fable-5-2"].outputLimit,
+      ).toBe(128_000);
+    });
+
+    it("is the limit the call goes out with, whatever the entry and the model", async () => {
+      process.env.STRICT_MODELS = "true";
+      const cases: Array<[Record<string, unknown>, ClaudeModelFacts | null]> = [
+        [{}, thinks],
+        [{}, plain],
+        [{}, null],
+        [{ effort: "max" }, thinks],
+        [{ maxOutputTokens: 8000 }, thinks],
+        [{ maxOutputTokens: 8000 }, plain],
+        [{ maxOutputTokens: 500_000 }, plain],
+        [{ maxOutputTokens: 900 }, null],
+      ];
+      for (const [settings, facts] of cases) {
+        process.env.AI_PROVIDERS = JSON.stringify([claude(settings)]);
+        lookup.facts.mockResolvedValue(facts);
+        const profile = (await getModelCatalogAsync()).outputProfiles["claude:claude-fable-5-2"];
+        const sent = buildClaudeRequest(
+          findResolvedModel("claude:claude-fable-5-2") as ResolvedModel,
+          facts,
+          { system: "s", user: "u", maxOutputTokens: ENGINE_MAX_OUTPUT_TOKENS },
+        );
+        expect(profile.outputLimit, JSON.stringify([settings, facts])).toBe(sent.max_tokens);
+        // It thinks exactly when the request leaves room for thinking unasked.
+        expect(profile.thinks).toBe(facts ? facts.adaptiveThinking : true);
+      }
+    });
+
+    it("sends the browser the profile and nothing else of a provider entry", async () => {
+      process.env.AI_PROVIDERS = JSON.stringify([claude({ effort: "max", maxOutputTokens: 9000 })]);
+      global.fetch = listing(listed("claude-fable-5-2", 128_000, true));
+      const sent = JSON.stringify(await getModelCatalogAsync());
+      expect(sent).not.toContain("secret-claude-key");
+      expect(sent).not.toContain("api.anthropic.com");
+      expect(JSON.parse(sent).outputProfiles).toEqual({
+        "claude:claude-fable-5-2": { outputLimit: 9000, thinks: true, effort: "max" },
+      });
     });
   });
 
@@ -384,10 +575,10 @@ describe("providers", () => {
       expect(grok).not.toHaveProperty("maxOutputTokens");
     });
 
-    it("keeps the settings out of what the browser is sent", async () => {
+    it("keeps the settings out of the model list: a seat does not carry them", async () => {
       process.env.STRICT_MODELS = "true";
       process.env.AI_PROVIDERS = JSON.stringify([entry({ effort: "max", maxOutputTokens: 64000 })]);
-      expect(await getModelInfoListAsync()).toEqual([
+      expect((await getModelCatalogAsync()).models).toEqual([
         {
           id: "claude:claude-opus-5-6",
           providerId: "claude",

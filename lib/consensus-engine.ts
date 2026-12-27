@@ -57,6 +57,7 @@ import type {
   TokenUsage,
 } from "./types";
 import { createVercelCaller } from "./core-caller";
+import { ENGINE_MAX_OUTPUT_TOKENS } from "./limits";
 import { findResolvedModel } from "./providers";
 import { JUDGE_PERSONA } from "./personas";
 import { addUsage, estimateCost, ZERO_USAGE } from "./pricing";
@@ -84,7 +85,7 @@ import {
 
 export { CostCapExceededError, parseClaimsJSON, shuffle };
 
-const MAX_OUTPUT_TOKENS = 1500;
+const MAX_OUTPUT_TOKENS = ENGINE_MAX_OUTPUT_TOKENS;
 const EARLY_STOP_DELTA_THRESHOLD = 3; // consensus score delta below this = converged
 
 /** Throw `CostCapExceededError` when the running cost crosses the cap. */

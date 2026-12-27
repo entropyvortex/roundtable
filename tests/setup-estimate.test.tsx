@@ -6,7 +6,7 @@ import { SWEEP_ENGINES, combineEstimates, estimateSweep } from "@/lib/sweep";
 import { DEFAULT_OPTIONS, useArenaStore } from "@/lib/store";
 import { estimateRun, formatEstimate } from "@/lib/estimate";
 import { DEFAULT_CUSTOM_SPEC, PERSONAS } from "@/lib/personas";
-import type { ModelInfo } from "@/lib/types";
+import type { ModelInfo, ModelOutputProfile } from "@/lib/types";
 
 const MODELS: ModelInfo[] = [
   { id: "openai:gpt-4o", providerId: "openai", providerName: "OpenAI", modelId: "gpt-4o" },
@@ -194,6 +194,96 @@ describe("EstimateBar", () => {
     const tip = screen.getByRole("tooltip", { hidden: true });
     expect(tip).toHaveTextContent(/Includes the judge\./);
     expect(tip).toHaveTextContent(/No price data for mystery-model; counted as \$0/);
+  });
+
+  describe("with a model that thinks on the panel", () => {
+    const FABLE: ModelInfo = {
+      id: "fable:claude-fable-5-2",
+      providerId: "fable",
+      providerName: "Fable",
+      modelId: "claude-fable-5-2",
+    };
+    const PROFILES = {
+      [FABLE.id]: { outputLimit: 64_000, thinks: true, effort: "max" },
+      [MODELS[0].id]: { outputLimit: 1500, thinks: false, effort: "high" },
+    };
+    const seedThinking = (profiles: Record<string, ModelOutputProfile> = PROFILES) => {
+      seed({ seats: 0, models: [...MODELS, FABLE] });
+      useArenaStore.setState({ outputProfiles: profiles });
+      useArenaStore.getState().addParticipant(FABLE, PERSONAS[0]);
+      useArenaStore.getState().addParticipant(MODELS[0], PERSONAS[1]);
+      useArenaStore.getState().setOption("engine", "blind-jury");
+      useArenaStore.getState().setOption("extractClaimsEnabled", false);
+    };
+
+    it("prices the run with the profiles the server sent, not at the engine's figures", () => {
+      seedThinking();
+      renderBar();
+      const { participants, options, prompt } = useArenaStore.getState();
+      const flat = estimateRun(participants, options, prompt.length);
+      const real = estimateRun(participants, options, prompt.length, PROFILES);
+      // One Fable call at its limit is 64,000 x $40 / 1M = $2.56 on its own.
+      expect(real.estCostUSD.high).toBeGreaterThan(2.56);
+      expect(flat.estCostUSD.high).toBeLessThan(0.1);
+      expect(screen.getByText(formatEstimate(real))).toBeInTheDocument();
+      expect(screen.queryByText(formatEstimate(flat))).not.toBeInTheDocument();
+    });
+
+    it("says in the assumptions how the thinking model is counted, and what is not counted", () => {
+      seedThinking();
+      renderBar();
+      const tip = screen.getByRole("tooltip", { hidden: true });
+      expect(tip).toHaveTextContent(
+        "claude-fable-5-2 thinks at effort max, and thinking is billed as output: ~17,200 tokens per call, at most 64,000.",
+      );
+      expect(tip).toHaveTextContent("The high figure has every call use its whole limit.");
+      expect(tip).toHaveTextContent(
+        "Thinking varies a lot from call to call, so the low figure is a typical run, not a floor.",
+      );
+      expect(tip).toHaveTextContent(
+        "Not counted, in cost or in time: reasoning that gpt-4o may be billed outside the output limit. The high figure is not a ceiling for such a model.",
+      );
+      expect(tip).toHaveTextContent(/1,200 output tokens per answer \(at most 1,500\)/);
+    });
+
+    it("names a provider's own limit for a model that does not think", () => {
+      seedThinking({ [MODELS[0].id]: { outputLimit: 4000, thinks: false } });
+      renderBar();
+      const tip = screen.getByRole("tooltip", { hidden: true });
+      expect(tip).toHaveTextContent(
+        "gpt-4o: at most 4,000 output tokens per call, as its provider is set up.",
+      );
+      expect(tip).not.toHaveTextContent(/thinks/);
+      expect(tip).not.toHaveTextContent(/not a floor/);
+      expect(tip).not.toHaveTextContent(/Not counted/);
+    });
+
+    it("prices the sweep with the same profiles", () => {
+      seedThinking();
+      renderBar();
+      const { participants, options, prompt } = useArenaStore.getState();
+      const sweep = formatEstimate(estimateSweep(participants, options, prompt.length, PROFILES));
+      expect(screen.getByRole("tooltip", { hidden: true })).toHaveTextContent(
+        `Run all three engines: ${sweep}.`,
+      );
+    });
+
+    it("warns that the cap can stop the run, on the figure at the limit", () => {
+      seedThinking();
+      useArenaStore.getState().setOption("costCapUSD", 1);
+      renderBar();
+      expect(
+        screen.getByText(
+          "The high estimate is above your $1.00 cost cap, so the run may stop early.",
+        ),
+      ).toBeInTheDocument();
+    });
+
+    it("says nothing extra for a panel counted at the engine's figures", () => {
+      renderBar();
+      const tip = screen.getByRole("tooltip", { hidden: true });
+      expect(tip).not.toHaveTextContent(/thinks|whole limit|Not counted/);
+    });
   });
 
   it("asks for seats instead of estimating an empty panel", () => {

@@ -17,6 +17,14 @@ export const MIN_SEATS = 2;
 /** The route clamps `costCapUSD` to this ceiling. */
 export const MAX_COST_CAP_USD = 50;
 
+/**
+ * Output tokens the engines allow one call for its visible answer. A provider
+ * entry's `maxOutputTokens` replaces it, and a Claude model that thinks gets
+ * room for the thinking as well (`claudeOutputLimit`). The pre-run estimate
+ * reads the same figure.
+ */
+export const ENGINE_MAX_OUTPUT_TOKENS = 1_500;
+
 /** Compare attempts: candidates per run (`/api/adjudicate`). */
 export const MIN_ATTEMPTS = 2;
 export const MAX_ATTEMPTS = 6;

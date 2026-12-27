@@ -43,6 +43,9 @@ export const CLAUDE_THINKING_MAX_TOKENS = 64_000;
  */
 const CLAUDE_TIMEOUT_MS = 60 * 60 * 1000;
 
+/** A facts lookup made for the model list must not hold the page up. */
+const FACTS_TIMEOUT_MS = 10_000;
+
 export const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 export type ClaudeEffort = (typeof CLAUDE_EFFORTS)[number];
 
@@ -81,9 +84,9 @@ export function toModelFacts(info: Anthropic.ModelInfo): ClaudeModelFacts {
 const factsByModel = new Map<string, Promise<ClaudeModelFacts | null>>();
 
 /**
- * A model's facts, asked for once per base URL and model. A failed lookup
- * is not kept, so the next call asks again; that call then goes out with
- * nothing model-specific (`null`).
+ * A model's facts, asked for once per base URL and model. A failed lookup,
+ * or an answer that cannot be read, is not kept, so the next call asks
+ * again; that call then goes out with nothing model-specific (`null`).
  */
 function modelFacts(
   client: Anthropic,
@@ -93,15 +96,18 @@ function modelFacts(
   const key = `${baseURL}\n${modelId}`;
   let facts = factsByModel.get(key);
   if (!facts) {
-    facts = client.models.retrieve(modelId).then(toModelFacts, (err: unknown) => {
-      factsByModel.delete(key);
-      console.warn(
-        "[RoundTable] Could not read what %s supports:",
-        modelId,
-        err instanceof Error ? err.message : err,
-      );
-      return null;
-    });
+    facts = client.models
+      .retrieve(modelId)
+      .then(toModelFacts)
+      .catch((err: unknown) => {
+        factsByModel.delete(key);
+        console.warn(
+          "[RoundTable] Could not read what %s supports:",
+          modelId,
+          err instanceof Error ? err.message : err,
+        );
+        return null;
+      });
     factsByModel.set(key, facts);
   }
   return facts;
@@ -110,6 +116,65 @@ function modelFacts(
 /** For tests: forget every model's facts. */
 export function forgetClaudeModelFacts(): void {
   factsByModel.clear();
+}
+
+/**
+ * Whether a call to the model thinks. Not knowing is treated as thinking: a
+ * current model thinks unasked, and too small a limit costs the whole answer
+ * where too large a one costs nothing.
+ */
+export function claudeThinks(facts: ClaudeModelFacts | null): boolean {
+  return facts ? facts.adaptiveThinking : true;
+}
+
+/**
+ * The `max_tokens` a call to a Claude model goes out with: the provider
+ * entry's `maxOutputTokens`, else room for thinking and the answer when the
+ * model thinks, else `engineLimit` (the engine's limit for a visible answer);
+ * never above the model's own maximum. The pre-run estimate prices a call
+ * with this same function, so what it counts is what is sent.
+ */
+export function claudeOutputLimit(
+  model: Pick<ResolvedModel, "maxOutputTokens">,
+  facts: ClaudeModelFacts | null,
+  engineLimit: number,
+): number {
+  const wanted =
+    model.maxOutputTokens ?? (claudeThinks(facts) ? CLAUDE_THINKING_MAX_TOKENS : engineLimit);
+  return facts?.maxTokens ? Math.min(wanted, facts.maxTokens) : wanted;
+}
+
+/**
+ * A model's facts as an entry of the Models API list carries them, or null
+ * when the entry does not (a proxy that lists ids only).
+ */
+export function factsFromListing(entry: unknown): ClaudeModelFacts | null {
+  if (!entry || typeof entry !== "object") return null;
+  const { capabilities } = entry as { capabilities?: unknown };
+  if (!capabilities || typeof capabilities !== "object") return null;
+  try {
+    return toModelFacts(entry as Anthropic.ModelInfo);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A model's facts for a provider entry: the lookup the caller makes before
+ * its first call, with the same memory, so asking here costs that call
+ * nothing later. Null when the lookup fails.
+ */
+export function claudeModelFacts(
+  model: Pick<ResolvedModel, "apiKey" | "baseUrl" | "modelId">,
+): Promise<ClaudeModelFacts | null> {
+  const baseURL = anthropicBaseUrl(model.baseUrl);
+  const client = new Anthropic({
+    apiKey: model.apiKey,
+    baseURL,
+    timeout: FACTS_TIMEOUT_MS,
+    maxRetries: 0,
+  });
+  return modelFacts(client, baseURL, model.modelId);
 }
 
 type CallText = Pick<ModelCallRequest, "system" | "user" | "maxOutputTokens">;
@@ -140,16 +205,9 @@ export function buildClaudeRequest(
     }
   }
 
-  // Not knowing is treated as thinking: a current model thinks unasked, and
-  // too small a limit costs the whole answer where too large a one costs nothing.
-  const thinks = facts ? facts.adaptiveThinking : true;
-  const wanted =
-    model.maxOutputTokens ?? (thinks ? CLAUDE_THINKING_MAX_TOKENS : call.maxOutputTokens);
-  const maxTokens = facts?.maxTokens ? Math.min(wanted, facts.maxTokens) : wanted;
-
   return {
     model: model.modelId,
-    max_tokens: maxTokens,
+    max_tokens: claudeOutputLimit(model, facts, call.maxOutputTokens),
     ...(call.system ? { system: call.system } : {}),
     messages: [{ role: "user", content: call.user }],
     ...(facts?.adaptiveThinking ? { thinking: { type: "adaptive" as const } } : {}),

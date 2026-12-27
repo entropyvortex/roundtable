@@ -37,6 +37,7 @@ export default function EstimateBar({ onRun, onSweep, onCancel, className }: Est
   const participants = useArenaStore((s) => s.participants);
   const options = useArenaStore((s) => s.options);
   const availableModels = useArenaStore((s) => s.availableModels);
+  const outputProfiles = useArenaStore((s) => s.outputProfiles);
   const modelsLoading = useArenaStore((s) => s.modelsLoading);
   const isRunning = useArenaStore((s) => s.isRunning);
   const currentRound = useArenaStore((s) => s.currentRound);
@@ -56,12 +57,18 @@ export default function EstimateBar({ onRun, onSweep, onCancel, className }: Est
 
   // Estimate what the page will send: the rounds raised to the engine's minimum.
   const estimate = useMemo(
-    () => estimateRun(participants, optionsForEngine(options, options.engine), inputLength),
-    [participants, options, inputLength],
+    () =>
+      estimateRun(
+        participants,
+        optionsForEngine(options, options.engine),
+        inputLength,
+        outputProfiles,
+      ),
+    [participants, options, inputLength, outputProfiles],
   );
   const sweepEstimate = useMemo(
-    () => estimateSweep(participants, options, prompt.length),
-    [participants, options, prompt.length],
+    () => estimateSweep(participants, options, prompt.length, outputProfiles),
+    [participants, options, prompt.length, outputProfiles],
   );
 
   const blocker = getRunBlocker({
@@ -86,6 +93,28 @@ export default function EstimateBar({ onRun, onSweep, onCancel, className }: Est
         Assumes ~{fmt(A.typicalOutputTokens)} output tokens per answer (at most{" "}
         {fmt(A.maxOutputTokens)}) and ~{A.secondsPerCall} s per call.
       </span>
+      {estimate.modelOutputs.map((m) => (
+        <span key={`${m.modelId}-${m.effort ?? ""}-${m.outputLimit}-${m.thinks}`}>
+          {m.thinks
+            ? `${m.modelId} thinks${m.effort ? ` at effort ${m.effort}` : ""}, and thinking is billed as output: ~${fmt(m.typicalOutputTokens)} tokens per call, at most ${fmt(m.outputLimit)}.`
+            : `${m.modelId}: at most ${fmt(m.outputLimit)} output tokens per call, as its provider is set up.`}
+        </span>
+      ))}
+      {estimate.modelOutputs.length > 0 && (
+        <span>The high figure has every call use its whole limit.</span>
+      )}
+      {estimate.modelOutputs.some((m) => m.thinks) && (
+        <span>
+          Thinking varies a lot from call to call, so the low figure is a typical run, not a floor.
+        </span>
+      )}
+      {estimate.uncountedReasoningModels.length > 0 && (
+        <span>
+          Not counted, in cost or in time: reasoning that{" "}
+          {estimate.uncountedReasoningModels.join(", ")} may be billed outside the output limit. The
+          high figure is not a ceiling for such a model.
+        </span>
+      )}
       <span>Later rounds re-read earlier answers, so they cost more.</span>
       {estimate.minRounds !== estimate.maxRounds && (
         <span>

@@ -65,6 +65,10 @@ const {
   anthropicBaseUrl,
   buildClaudeRequest,
   callClaude,
+  claudeModelFacts,
+  claudeOutputLimit,
+  claudeThinks,
+  factsFromListing,
   forgetClaudeModelFacts,
   toModelFacts,
 } = await import("@/lib/anthropic-caller");
@@ -172,6 +176,103 @@ describe("anthropicBaseUrl", () => {
     expect(anthropicBaseUrl("https://api.anthropic.com/v1")).toBe("https://api.anthropic.com");
     expect(anthropicBaseUrl("https://api.anthropic.com/v1/")).toBe("https://api.anthropic.com");
     expect(anthropicBaseUrl("https://api.anthropic.com")).toBe("https://api.anthropic.com");
+  });
+});
+
+describe("claudeOutputLimit: one rule for the call and for the estimate", () => {
+  const thinks = toModelFacts(FABLE);
+  const plain = toModelFacts(HAIKU_4_5);
+
+  it("a model that thinks gets room for thinking and the answer; one that does not, the engine's limit", () => {
+    expect(claudeOutputLimit({}, thinks, 1500)).toBe(CLAUDE_THINKING_MAX_TOKENS);
+    expect(claudeOutputLimit({}, plain, 1500)).toBe(1500);
+    expect(claudeOutputLimit({}, plain, 2000)).toBe(2000);
+    expect(claudeThinks(thinks)).toBe(true);
+    expect(claudeThinks(plain)).toBe(false);
+  });
+
+  it("not knowing the model is treated as thinking", () => {
+    expect(claudeThinks(null)).toBe(true);
+    expect(claudeOutputLimit({}, null, 1500)).toBe(CLAUDE_THINKING_MAX_TOKENS);
+  });
+
+  it("the provider entry's limit replaces both, up to the model's own maximum", () => {
+    expect(claudeOutputLimit({ maxOutputTokens: 8000 }, thinks, 1500)).toBe(8000);
+    expect(claudeOutputLimit({ maxOutputTokens: 8000 }, plain, 1500)).toBe(8000);
+    expect(claudeOutputLimit({ maxOutputTokens: 500_000 }, thinks, 1500)).toBe(128_000);
+    expect(claudeOutputLimit({ maxOutputTokens: 500_000 }, plain, 1500)).toBe(64_000);
+    // Unknown model: nothing to cap it with.
+    expect(claudeOutputLimit({ maxOutputTokens: 500_000 }, null, 1500)).toBe(500_000);
+  });
+
+  it("is what a request is built with", () => {
+    for (const facts of [thinks, plain, null]) {
+      for (const maxOutputTokens of [undefined, 900, 8000, 500_000]) {
+        const m = model({ maxOutputTokens });
+        expect(buildClaudeRequest(m, facts, CALL).max_tokens).toBe(
+          claudeOutputLimit(m, facts, CALL.maxOutputTokens),
+        );
+      }
+    }
+  });
+});
+
+describe("factsFromListing", () => {
+  it("reads an entry of the Models API list like a single lookup", () => {
+    expect(factsFromListing(FABLE)).toEqual(toModelFacts(FABLE));
+    expect(factsFromListing(HAIKU_4_5)).toEqual(toModelFacts(HAIKU_4_5));
+  });
+
+  it("is null for an entry that says nothing, or nothing readable, about the model", () => {
+    expect(factsFromListing({ id: "claude-x", type: "model" })).toBeNull();
+    expect(factsFromListing({ id: "claude-x", capabilities: null })).toBeNull();
+    expect(factsFromListing({ id: "claude-x", capabilities: { effort: null } })).toBeNull();
+    expect(factsFromListing(null)).toBeNull();
+    expect(factsFromListing("claude-x")).toBeNull();
+  });
+});
+
+describe("claudeModelFacts", () => {
+  it("is the caller's own lookup: asked once, and the first call asks nothing more", async () => {
+    expect(await claudeModelFacts(model())).toEqual(toModelFacts(FABLE));
+    expect(await claudeModelFacts(model())).toEqual(toModelFacts(FABLE));
+    await callClaude(model(), req());
+    expect(sdk.state.retrieved).toEqual(["claude-fable-5-2"]);
+  });
+
+  it("does not wait long and does not retry: the model list is waiting on it", async () => {
+    await claudeModelFacts(model());
+    expect(sdk.state.clients[0]).toMatchObject({
+      apiKey: "test-key",
+      baseURL: "https://api.anthropic.com",
+      timeout: 10_000,
+      maxRetries: 0,
+    });
+  });
+
+  it("is null when the lookup fails, and asks again next time", async () => {
+    sdk.state.retrieve = async () => {
+      throw new Error("no route to host");
+    };
+    expect(await claudeModelFacts(model())).toBeNull();
+    sdk.state.retrieve = async () => FABLE;
+    expect(await claudeModelFacts(model())).toEqual(toModelFacts(FABLE));
+    expect(sdk.state.retrieved).toHaveLength(2);
+  });
+
+  it("an answer that cannot be read is a failed lookup, not a failed call", async () => {
+    // A record whose capabilities lack the thinking entry.
+    sdk.state.retrieve = async () => ({ id: "claude-fable-5-2", capabilities: { effort: null } });
+    expect(await claudeModelFacts(model())).toBeNull();
+    const res = await callClaude(model(), req());
+    expect(res.content).toBe("An answer.");
+    // Sent as an unknown model: room for thinking, no thinking field.
+    expect(sdk.state.streams[0].params.max_tokens).toBe(CLAUDE_THINKING_MAX_TOKENS);
+    expect(sdk.state.streams[0].params).not.toHaveProperty("thinking");
+    // Not kept: the next call asks again.
+    sdk.state.retrieve = async () => FABLE;
+    await callClaude(model(), req());
+    expect(sdk.state.streams[1].params.thinking).toEqual({ type: "adaptive" });
   });
 });
 
