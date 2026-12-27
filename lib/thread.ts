@@ -249,17 +249,16 @@ const str = (x: unknown): string => (typeof x === "string" ? x : "");
 /** The judge's sections as the conclusion of a turn, or null when no judge wrote one. */
 function judgeBody(judge: JudgeResult | null | undefined, room: number): string | null {
   if (!judge || typeof judge !== "object") return null;
-  const sections = // In the order the judge card shows them.
-    (
-      [
-        ["Stress test verdict", judge.stressVerdict],
-        ["Majority position", judge.majorityPosition],
-        ["Minority positions", judge.minorityPositions],
-        ["Unresolved disputes", judge.unresolvedDisputes],
-      ] as const
-    )
-      .map(([label, text]) => ({ label, text: withoutMarkers(str(text)) }))
-      .filter((s) => s.text !== "");
+  // In the order the judge card shows them.
+  const parts = [
+    ["Stress test verdict", judge.stressVerdict],
+    ["Majority position", judge.majorityPosition],
+    ["Minority positions", judge.minorityPositions],
+    ["Unresolved disputes", judge.unresolvedDisputes],
+  ] as const;
+  const sections = parts
+    .map(([label, text]) => ({ label, text: withoutMarkers(str(text)) }))
+    .filter((s) => s.text !== "");
   const title = "The judge's synthesis:";
   if (sections.length === 0) {
     const whole = withoutMarkers(str(judge.content));
