@@ -25,6 +25,13 @@
 //
 // All engines accept an optional AbortSignal and forward it to
 // every provider call.
+//
+// A follow-up run also gets the earlier turns of its conversation
+// (./thread). They are client text, so they go where the question goes
+// in a user message and nowhere else: `briefing` below gives each engine
+// the question as its seats read it (`ask`), and the one place the
+// question enters a system prompt, the default judge's, keeps the bare
+// question and reads the earlier turns in its user message.
 
 import {
   assertWithinCostCap,
@@ -54,6 +61,7 @@ import type {
   JudgeResult,
   ClaimDigest,
   RedTeamRole,
+  ThreadTurn,
   TokenUsage,
 } from "./types";
 import { createVercelCaller } from "./core-caller";
@@ -61,6 +69,7 @@ import { ENGINE_MAX_OUTPUT_TOKENS } from "./limits";
 import { findResolvedModel } from "./providers";
 import { JUDGE_PERSONA } from "./personas";
 import { addUsage, estimateCost, ZERO_USAGE } from "./pricing";
+import { buildThreadContext, questionWithThread, sanitizeThread, turnNumber } from "./thread";
 import {
   attackableSeats,
   buildAttackerSystemPrompt,
@@ -90,6 +99,26 @@ const EARLY_STOP_DELTA_THRESHOLD = 3; // consensus score delta below this = conv
 
 /** Throw `CostCapExceededError` when the running cost crosses the cap. */
 const enforceCostCap = assertWithinCostCap;
+
+// ── Follow-up turns ────────────────────────────────────────
+
+/**
+ * How a run reads its question. `ask` is for user messages: the earlier
+ * turns, then the question (or the question alone on a first turn).
+ * `context` is the earlier turns alone, null on a first turn.
+ */
+interface Briefing {
+  context: string | null;
+  ask: string;
+}
+
+function briefing(prompt: string, thread: readonly ThreadTurn[]): Briefing {
+  const context = buildThreadContext(thread);
+  return {
+    context,
+    ask: context ? questionWithThread(context, prompt, turnNumber(thread)) : prompt,
+  };
+}
 
 // ── Core shape adapters ────────────────────────────────────
 
@@ -313,6 +342,12 @@ async function runJudge(
    * ledger). `user` receives the formatted final-round responses.
    */
   brief?: { system: string; user: (finalBlock: string) => string },
+  /**
+   * A follow-up run's earlier turns, for the default judge. They go in
+   * front of its user message; its system prompt holds `userPrompt`, the
+   * bare question, as on a first turn.
+   */
+  threadContext?: string | null,
 ): Promise<JudgeResult> {
   const resolved = findResolvedModel(judgeModelId);
   if (!resolved) {
@@ -322,7 +357,11 @@ async function runJudge(
   emit({ type: "judge-start", modelId: resolved.modelId, providerName: resolved.providerName });
 
   const finalBlock = buildJudgeContext(finalResponses, participants);
-  const context = brief ? brief.user(finalBlock) : finalBlock;
+  const context = brief
+    ? brief.user(finalBlock)
+    : threadContext
+      ? `${threadContext}\n\n${finalBlock}`
+      : finalBlock;
   const system = brief
     ? brief.system
     : buildJudgeSystemPrompt({
@@ -450,8 +489,10 @@ async function runCVPConsensus(
   participants: Participant[],
   options: ConsensusOptions,
   emit: (event: ConsensusEvent) => void,
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
+  thread: readonly ThreadTurn[],
 ): Promise<number> {
+  const { context, ask } = briefing(prompt, thread);
   const totalRounds = options.rounds;
   const allResponses: RoundResponse[] = [];
   const roundScores: number[] = [];
@@ -482,7 +523,7 @@ async function runCVPConsensus(
           totalRounds,
           [],
         );
-        return streamParticipant(participant, systemPrompt, prompt, round, emit, signal);
+        return streamParticipant(participant, systemPrompt, ask, round, emit, signal);
       });
       const results = await Promise.all(promises);
       roundResponses.push(...results);
@@ -507,7 +548,7 @@ async function runCVPConsensus(
         const response = await streamParticipant(
           participant,
           systemPrompt,
-          prompt,
+          ask,
           round,
           emit,
           signal,
@@ -554,6 +595,8 @@ async function runCVPConsensus(
       prompt,
       emit,
       signal,
+      undefined,
+      context,
     );
     runningCostUSD += judge.usage?.estimatedCostUSD ?? 0;
     enforceCostCap(runningCostUSD, options.costCapUSD);
@@ -591,8 +634,10 @@ async function runBlindJuryConsensus(
   participants: Participant[],
   options: ConsensusOptions,
   emit: (event: ConsensusEvent) => void,
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
+  thread: readonly ThreadTurn[],
 ): Promise<number> {
+  const { context, ask } = briefing(prompt, thread);
   let runningCostUSD = 0;
 
   // One and only round — parallel, no cross-visibility.
@@ -608,7 +653,7 @@ async function runBlindJuryConsensus(
       streamParticipant(
         p,
         buildBlindJurorSystemPrompt(p.persona.systemPrompt),
-        prompt,
+        ask,
         1,
         emit,
         signal,
@@ -629,7 +674,16 @@ async function runBlindJuryConsensus(
 
   // Blind Jury always runs the judge if a model is available.
   if (options.judgeEnabled && options.judgeModelId) {
-    const judge = await runJudge(options.judgeModelId, results, participants, prompt, emit, signal);
+    const judge = await runJudge(
+      options.judgeModelId,
+      results,
+      participants,
+      prompt,
+      emit,
+      signal,
+      undefined,
+      context,
+    );
     runningCostUSD += judge.usage?.estimatedCostUSD ?? 0;
     enforceCostCap(runningCostUSD, options.costCapUSD);
   }
@@ -660,8 +714,12 @@ async function runAdversarialConsensus(
   participants: Participant[],
   options: ConsensusOptions,
   emit: (event: ConsensusEvent) => void,
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
+  thread: readonly ThreadTurn[],
 ): Promise<number> {
+  // Every Red team prompt carries the question in a user message, the
+  // judge's included, so all of them read it with the earlier turns.
+  const { ask } = briefing(prompt, thread);
   const totalRounds = options.rounds;
   const allResponses: RoundResponse[] = [];
   let ledger = emptyLedger();
@@ -680,7 +738,7 @@ async function runAdversarialConsensus(
       streamParticipant(
         p,
         buildOpeningSystemPrompt(p.persona.systemPrompt, totalRounds),
-        prompt,
+        ask,
         1,
         emit,
         signal,
@@ -735,7 +793,7 @@ async function runAdversarialConsensus(
     const attackerResponse = await streamParticipant(
       attacker,
       buildAttackerSystemPrompt(round, totalRounds, defenders.length),
-      buildAttackerUserPrompt({ question: prompt, defenders, priorResponses, ledger, round }),
+      buildAttackerUserPrompt({ question: ask, defenders, priorResponses, ledger, round }),
       round,
       emit,
       signal,
@@ -772,7 +830,7 @@ async function runAdversarialConsensus(
           defender,
           buildDefenderSystemPrompt(defender.persona.systemPrompt, round, totalRounds),
           buildDefenderUserPrompt({
-            question: prompt,
+            question: ask,
             defender,
             attacker,
             attack: ledger.attacks.find((a) => a.round === round && a.targetId === defender.id),
@@ -834,7 +892,7 @@ async function runAdversarialConsensus(
             rulingIdsFor(p.id, ledger),
           ),
           buildFinalUserPrompt({
-            question: prompt,
+            question: ask,
             participant: p,
             participants,
             priorResponses,
@@ -876,7 +934,7 @@ async function runAdversarialConsensus(
       {
         system: RED_TEAM_JUDGE_SYSTEM_PROMPT,
         user: (finalBlock) =>
-          buildRedTeamJudgeUserPrompt({ question: prompt, ledger, participants, finalBlock }),
+          buildRedTeamJudgeUserPrompt({ question: ask, ledger, participants, finalBlock }),
       },
     );
     runningCostUSD += judge.usage?.estimatedCostUSD ?? 0;
@@ -917,13 +975,18 @@ export async function runConsensus(
   options: ConsensusOptions,
   emit: (event: ConsensusEvent) => void,
   signal?: AbortSignal,
+  /** A follow-up run: the earlier turns of its conversation, oldest first. */
+  thread?: unknown,
 ): Promise<void> {
+  // Sanitised here too, whatever the caller did: this is where the text
+  // enters prompts.
+  const turns = sanitizeThread(thread);
   if (options.engine === "blind-jury") {
-    await runBlindJuryConsensus(prompt, participants, options, emit, signal);
+    await runBlindJuryConsensus(prompt, participants, options, emit, signal, turns);
   } else if (options.engine === "adversarial") {
-    await runAdversarialConsensus(prompt, participants, options, emit, signal);
+    await runAdversarialConsensus(prompt, participants, options, emit, signal, turns);
   } else {
-    await runCVPConsensus(prompt, participants, options, emit, signal);
+    await runCVPConsensus(prompt, participants, options, emit, signal, turns);
   }
 }
 

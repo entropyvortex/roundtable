@@ -4,11 +4,14 @@
 // - Server-side limits on prompt size, participant count, round count
 // - Personas are server-rebuilt from persona IDs (client systemPrompts ignored)
 // - Engine options are validated and clamped server-side
+// - A follow-up's earlier turns (`thread`) are trimmed to a fixed budget and
+//   reach the models as labelled text in user messages, never in a system prompt
 // - Request abort signal is forwarded to the engine
 // - Basic rate limiting via in-memory sliding window
 
 import type { ConsensusEvent, ConsensusOptions, EngineType } from "@/lib/types";
 import { runConsensus } from "@/lib/consensus-engine";
+import { sanitizeThread } from "@/lib/thread";
 import {
   clientIp,
   createRateLimiter,
@@ -38,6 +41,8 @@ interface LooseRequestBody {
   participants?: unknown;
   rounds?: unknown; // legacy
   options?: unknown;
+  /** A follow-up run: the earlier turns of its conversation. */
+  thread?: unknown;
 }
 
 function parseEngine(v: unknown): EngineType {
@@ -129,6 +134,11 @@ export async function POST(request: Request) {
 
   const options = parseOptions(body);
 
+  // Earlier turns of a conversation are client text, as the prompt is. They
+  // are never rejected: what is not a turn is dropped and what does not fit
+  // the context budget is left out, oldest first.
+  const thread = sanitizeThread(body.thread);
+
   // ── Rebuild participants server-side ─────────────────────
   // Never trust client-supplied systemPrompts or arbitrary model IDs.
   // Re-resolve models and personas from their IDs.
@@ -171,6 +181,7 @@ export async function POST(request: Request) {
           options,
           emit,
           request.signal, // forward abort signal
+          thread,
         );
       } catch (err) {
         if (err instanceof Error && err.name === "AbortError") return;

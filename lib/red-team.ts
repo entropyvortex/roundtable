@@ -433,6 +433,15 @@ export function parseRulings(content: string): Map<string, BenchRuling> {
   return out;
 }
 
+/** A final-round answer without its `RULING …` lines: the position the seat ends on. */
+export function stripRulingLines(content: string): string {
+  return content
+    .split(/\r?\n/)
+    .filter((line) => !RULING_LINE.test(bare(line)))
+    .join("\n")
+    .trim();
+}
+
 /**
  * Markdown joins lines separated by a single line break, but an attacker's
  * answer and a list of rulings are written one field per line. For display

@@ -20,6 +20,7 @@ import { addUsage, ZERO_USAGE } from "./pricing";
 import { optionsForEngine } from "./engine-rules";
 import { MAX_ATTEMPTS, MAX_CHECKS_PER_ATTEMPT, MIN_ATTEMPTS } from "./limits";
 import { ledgerFromTranscript } from "./red-team";
+import { sanitizeThread, threadAfter } from "./thread";
 
 let attemptCounter = 0;
 
@@ -71,6 +72,14 @@ function snapshotRunOptions(snapshot: SessionSnapshot): ConsensusOptions {
   return { ...DEFAULT_OPTIONS, ...snapshot.options, engine };
 }
 
+/**
+ * The question of the run in the store: the one it was asked, or Setup's box
+ * while nothing has run or loaded.
+ */
+export function runQuestionOf(s: Pick<ArenaState, "runPrompt" | "prompt">): string {
+  return s.runPrompt ?? s.prompt;
+}
+
 const freshUsageState = () => ({
   tokenTotal: { ...ZERO_USAGE } as TokenUsage,
   usageByParticipant: {} as Record<string, TokenUsage>,
@@ -111,6 +120,8 @@ export const useArenaStore = create<ArenaState>((set, get) => ({
   sweepResults: [],
 
   runOptions: null,
+  runPrompt: null,
+  thread: [],
   runError: null,
 
   attempts: Array.from({ length: MIN_ATTEMPTS }, newAttempt),
@@ -278,13 +289,14 @@ export const useArenaStore = create<ArenaState>((set, get) => ({
 
   // ── Lifecycle ──────────────────────────────────────────────
 
-  startConsensus: (engine) => {
+  startConsensus: (engine, question) => {
     const controller = new AbortController();
-    const options = get().options;
+    const { options, prompt } = get();
     set({
       // What the request carries. Setup may change while the run streams
       // and a sweep sends another engine, so the run keeps its own copy.
       runOptions: optionsForEngine(options, engine ?? options.engine),
+      runPrompt: (question ?? prompt).trim(),
       runError: null,
       isRunning: true,
       currentRound: 0,
@@ -517,6 +529,17 @@ export const useArenaStore = create<ArenaState>((set, get) => ({
       claimsRunning: false,
     })),
 
+  // ── Follow-up turns ────────────────────────────────────────
+
+  beginFollowUp: (question) => {
+    const s = get();
+    // Only a finished run has a conclusion to hand over.
+    if (s.isRunning || s.finalScore === null) return;
+    set({ thread: threadAfter(s.getSnapshot()), prompt: question });
+  },
+
+  clearThread: () => set({ thread: [] }),
+
   reset: () =>
     set((s) => {
       s.abortController?.abort();
@@ -543,6 +566,8 @@ export const useArenaStore = create<ArenaState>((set, get) => ({
         runStartedAt: null,
         runEndedAt: null,
         runOptions: null,
+        runPrompt: null,
+        thread: [],
         runError: null,
         compare: null,
       };
@@ -572,6 +597,9 @@ export const useArenaStore = create<ArenaState>((set, get) => ({
       // Opening a Compare engines row keeps the user's Setup configuration.
       ...(opts?.keepOptions ? {} : { options: snapshot.options }),
       runOptions: snapshotRunOptions(snapshot),
+      runPrompt: snapshot.prompt ?? "",
+      // From a permalink or storage, so trimmed like a request's.
+      thread: sanitizeThread(snapshot.thread),
       runError: null,
       rounds: snapshot.rounds,
       finalScore: snapshot.finalScore,
@@ -606,11 +634,11 @@ export const useArenaStore = create<ArenaState>((set, get) => ({
 
   getSnapshot: (): SessionSnapshot => {
     const s = get();
-    // The run's own options, not whatever Setup holds now.
+    // The run's own options and question, not whatever Setup holds now.
     const options = s.runOptions ?? optionsForEngine(s.options, s.options.engine);
     return {
       v: 1,
-      prompt: s.prompt,
+      prompt: runQuestionOf(s),
       engine: options.engine,
       options,
       participants: s.participants,
@@ -621,6 +649,7 @@ export const useArenaStore = create<ArenaState>((set, get) => ({
       disagreements: s.disagreements,
       claims: s.claims,
       ...(s.attackLedger ? { attackLedger: s.attackLedger } : {}),
+      ...(s.thread.length > 0 ? { thread: s.thread } : {}),
       tokenTotal: s.tokenTotal,
       createdAt: Date.now(),
     };

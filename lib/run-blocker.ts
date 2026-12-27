@@ -44,6 +44,49 @@ function attemptsBlocker(attempts: readonly Pick<AttemptDraft, "content">[]): st
   return null;
 }
 
+/** What a follow-up needs to know about the run on screen, besides the readiness inputs. */
+export interface FollowUpReadinessInput extends Omit<RunReadinessInput, "prompt" | "attempts"> {
+  isRunning: boolean;
+  /** The final score of the run on screen; null when it did not finish. */
+  finalScore: number | null;
+  /**
+   * The question the run on screen was asked (the store's `runPrompt`, not
+   * Setup's box). A turn without one cannot be handed over; only a saved run
+   * that was stored without its question has none.
+   */
+  runQuestion: string;
+  sharedView: boolean;
+  sweepActive: boolean;
+}
+
+/**
+ * Whether the run on screen is one a follow-up can be asked about at all:
+ * finished, the user's own (not a shared link), and a single run (not the
+ * three results of a sweep). The box and the header button show on this.
+ */
+export function followUpOffered(
+  s: Pick<FollowUpReadinessInput, "isRunning" | "finalScore" | "sharedView" | "sweepActive">,
+): boolean {
+  return s.finalScore !== null && !s.isRunning && !s.sharedView && !s.sweepActive;
+}
+
+/**
+ * The reason a follow-up to the run on screen can't be asked right now,
+ * or `null` when it can. `question` is the follow-up; `s.options.engine`
+ * is the engine it would run on.
+ */
+export function getFollowUpBlocker(s: FollowUpReadinessInput, question: string): string | null {
+  if (s.isRunning) return "Wait for the run to finish";
+  if (s.sharedView) return "A shared run is read-only";
+  if (s.sweepActive) return "Open one engine's run to follow it up";
+  if (s.finalScore === null) return "Only a finished run can be followed up";
+  if (s.options.engine === "compare-attempts") return "Compare attempts has no follow-up";
+  if (!s.runQuestion.trim())
+    return "This run was saved without its question, so it cannot be followed up";
+  if (!question.trim()) return "Write a follow-up question";
+  return getRunBlocker({ ...s, prompt: question });
+}
+
 /**
  * The reason a run can't start right now, in plain words, or `null` when
  * it can. Covers every check the server route makes, so the Run button is

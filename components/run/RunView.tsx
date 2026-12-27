@@ -6,11 +6,14 @@
 // Layout is CSS-only: ≥ lg a two-column grid (Brief + Signals left,
 // Transcript right); below lg the same three panes become tabs. Each
 // pane renders exactly once so anchors and ids stay unique.
+//
+// A follow-up run shows the earlier turns it was told about above the
+// panes, and a finished run ends with the box for the next question.
 
 import { useCallback, useState } from "react";
 import { MessagesSquare } from "lucide-react";
 import { useArenaStore } from "@/lib/store";
-import type { SessionSnapshot } from "@/lib/types";
+import type { EngineType, SessionSnapshot } from "@/lib/types";
 import { Button, EmptyState, TabPanel, Tabs, cn, type TabItem } from "@/components/ui";
 import RunHeader from "./RunHeader";
 import CompareView from "./CompareView";
@@ -18,6 +21,8 @@ import CompareEngines from "./CompareEngines";
 import Brief from "./Brief";
 import Signals from "./Signals";
 import Transcript from "./Transcript";
+import ThreadTrail from "./ThreadTrail";
+import FollowUp from "./FollowUp";
 import { useTranscriptNav, type JumpTarget } from "./navigation";
 
 export interface RunViewProps {
@@ -29,6 +34,8 @@ export interface RunViewProps {
   onRerun: () => void;
   /** Load one sweep engine's snapshot into the run view. */
   onOpenSnapshot: (snapshot: SessionSnapshot) => void;
+  /** Ask the panel a follow-up to the finished run, on `engine`. */
+  onFollowUp: (question: string, engine: EngineType) => void;
 }
 
 type Pane = "brief" | "transcript" | "signals";
@@ -40,7 +47,13 @@ const PANES: TabItem<Pane>[] = [
   { id: "signals", label: "Signals" },
 ];
 
-export default function RunView({ onCancel, onNewRun, onRerun, onOpenSnapshot }: RunViewProps) {
+export default function RunView({
+  onCancel,
+  onNewRun,
+  onRerun,
+  onOpenSnapshot,
+  onFollowUp,
+}: RunViewProps) {
   const hasRounds = useArenaStore((s) => s.rounds.length > 0);
   const isRunning = useArenaStore((s) => s.isRunning);
   const sweepActive = useArenaStore((s) => s.sweepActive);
@@ -79,9 +92,12 @@ export default function RunView({ onCancel, onNewRun, onRerun, onOpenSnapshot }:
   return (
     <div className="space-y-4">
       <RunHeader onCancel={onCancel} onNewRun={onNewRun} onRerun={onRerun} />
+      <ThreadTrail />
       <CompareEngines onOpenSnapshot={onOpenSnapshot} />
       {/* Fresh pane / round state for every new run. */}
       <RunPanes key={runStartedAt ?? "loaded"} />
+      {/* A new run starts with an empty box. */}
+      <FollowUp key={`follow-up-${runStartedAt ?? "loaded"}`} onFollowUp={onFollowUp} />
     </div>
   );
 }

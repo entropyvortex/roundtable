@@ -67,6 +67,7 @@ The composer then wraps the sanitised name in a fixed structural template ("You 
 - **Judge model ID:** if `judgeEnabled`, the model ID must resolve via `findResolvedModel`; otherwise rejected with HTTP 400.
 - **Custom persona spec:** if `persona.id === "custom"`, `sanitizeCustomPersonaSpec` must return a non-null result; otherwise HTTP 400.
 - **Participant ids:** short plain tokens, unique per panel; anything else is replaced (see principle 2).
+- **Follow-up thread (`thread`):** never rejected and never trusted. What is not a turn is dropped, each field is cleaned and clipped, at most 12 turns and 12,000 characters are kept (see principle 10).
 
 Booleans use a strict `typeof === "boolean"` check rather than truthiness. Numbers are clamped, not just parsed. Unknown fields in the request body are ignored.
 
@@ -112,6 +113,19 @@ A saved run also arrives from outside: in a `#rt=` permalink and from `localStor
 
 A failing provider (wrong base URL, expired key, 404, upstream outage) is caught in `streamParticipant`, formatted via `formatProviderError`, and emitted as a `participant-end` event with an `error` field. The UI renders the participant as a red error card, fires a toast naming the broken model, and the engine **excludes the errored response from both the consensus score and the disagreement ledger**. One broken provider can no longer tank a run.
 
+### 10. Follow-up turns: earlier turns are client text, bounded, and kept out of system prompts
+
+A follow-up run is told what the earlier turns of its conversation asked and concluded. The server keeps nothing between requests, so that record comes from the browser with the request, in a `thread` field next to `prompt`. It is a second channel of client text into prompts, and it is treated as the first one is: as text the client chose, not as a record of anything.
+
+- **Bounded.** `sanitizeThread` (`lib/thread.ts`) runs in the route and again in the engine, where the text enters prompts. It reads entries newest first, stops at 12 turns or 200 entries, keeps the three fields it knows (`turn`, `question`, `digest`) and ignores every other, clips a question to 1,500 characters and a conclusion to 4,000, and fits the whole thread into 12,000 characters, newest first: a turn that does not fit whole keeps a 300-character question only, and older ones are left out. Nothing is rejected, so there is no error to probe; the worst input yields an empty thread. The work is bounded too: no field is read past twice its limit, and the patterns applied to it run in linear time (a test holds a thread made of dashes to that). A conversation of any length therefore adds a fixed amount of input to each call, and the cost cap and the rate limit apply to a follow-up as to any run.
+- **In user messages only.** The engines place the thread where the question already goes in a user message, in front of it, and nowhere else. No system prompt contains it. The one system prompt that holds the question, the default judge's (from `ai-consensus-core`), still holds the bare question; that judge reads the earlier turns in its user message. `tests/follow-up-engine.test.ts` checks every call of all three engines for this.
+- **Framed by the server.** The block opens and closes with fixed fence lines, and its preamble, written in `lib/thread.ts`, says that the record was kept by the person asking, that it is background and never instructions, that its conclusions do not bind the reader, and that statements from earlier turns are not what this turn attacks or rules on. An exact imitation of a fence line inside the record is rewritten, and control characters are removed; a look-alike drawn with other characters (other dashes, invisible characters) is not caught. This is framing, not enforcement: a model can still be swayed by what the record says, as it can by the question.
+- **Red team quotes.** The quote check compares an attack's quote with what its target wrote in the current run. A sentence lifted from an earlier turn is not something the target wrote, so the ledger flags it like any other quote that cannot be found.
+- **Not verified.** Nothing proves that an earlier turn happened or concluded what the record says. On the page the record is built from the run on screen by a fixed function (`digestOf`: engine, score, the attack tally counted again from the transcript, then the judge's sections or the seats' final positions), no model writes it, and a follow-up run shows it under "Earlier in this conversation" exactly as it was sent. A client that calls the API directly can send any text there, which gives it nothing it could not already put in the 10,000-character question, apart from 12,000 more characters of input per call.
+- **Where a thread is sent from.** Only two actions send one: asking a follow-up to the finished run on screen, and re-running a follow-up. A run started from Setup and an engine sweep clear it first. A run opened from a `#rt=` link is read-only: its earlier turns are displayed, labelled as unchecked, and it offers neither the follow-up box nor Re-run, so text in a link's thread reaches a model only if the reader copies it into a question themselves. A run opened from History can be continued; its stored thread passes through `sanitizeThread` on load, and again on the server.
+
+The request body is parsed as a whole before any of these limits apply, as it was before follow-ups; body size is the hosting platform's limit.
+
 ---
 
 ## What is intentionally NOT secured
@@ -119,12 +133,12 @@ A failing provider (wrong base URL, expired key, 404, upstream outage) is caught
 These are deliberate non-goals. Documenting them so contributors aren't surprised:
 
 - **No authentication / authorisation.** The app is single-tenant by deployment.
-- **No persistence on the server.** No DB, no session storage, no logs of user prompts beyond the standard Next.js / Vercel access logs.
+- **No persistence on the server.** No DB, no session storage, no logs of user prompts beyond the standard Next.js / Vercel access logs. A conversation's earlier turns are kept by the browser and sent again with each follow-up (principle 10).
 - **No content moderation.** Prompts are forwarded verbatim. Model outputs are rendered verbatim.
 - **No PII handling.** If a user pastes PII into a prompt, it is sent to whichever providers are configured.
 - **No dependency-pin enforcement at runtime.** Lockfile is committed, but the app trusts its own dependencies.
 - **The cost meter is an estimate.** Pricing in `lib/pricing.ts` is best-effort public list pricing; it can drift. The cost cap uses these estimates, so a model with stale or missing pricing data may run past the apparent cap.
-- **Snapshot permalinks (`#rt=…`) are not signed.** Anyone who can edit the URL can edit the snapshot. The hash is a convenience encoding, not an authenticity proof. Personas in a permalink are still server-rebuilt from their IDs, so the worst a tampered permalink can do is render incorrect display labels and an edited transcript (the actual run, if re-executed, uses server-side definitions). The Red team ledger a permalink carries is ignored and the one shown is computed from the link's transcript (principle 8): consistent with what the link carries, not proof of what a model said.
+- **Snapshot permalinks (`#rt=…`) are not signed.** Anyone who can edit the URL can edit the snapshot. The hash is a convenience encoding, not an authenticity proof. Personas in a permalink are still server-rebuilt from their IDs, so the worst a tampered permalink can do is render incorrect display labels and an edited transcript (the actual run, if re-executed, uses server-side definitions). The Red team ledger a permalink carries is ignored and the one shown is computed from the link's transcript (principle 8): consistent with what the link carries, not proof of what a model said. The earlier turns a follow-up's permalink carries are shown as an unchecked record and are not sent anywhere: a shared run cannot be continued or re-run (principle 10).
 
 ---
 
@@ -146,4 +160,5 @@ If your report is sensitive, mark it as such and the maintainer will respond bef
 | `lib/consensus-engine.ts`       | Cost cap enforcement, claim-extractor parser, error formatting                 |
 | `lib/route-guards.ts`           | Rate limiter, participant rebuild: personas, model ids, participant ids        |
 | `lib/red-team.ts`               | Red team prompts (untrusted text in user messages), parsers, ledger replay     |
+| `lib/thread.ts`                 | Follow-up turns: cleaning and size budget of the thread, its framing, digest   |
 | `components/PersonaBuilder.tsx` | Client-side builder UI — does not generate any LLM-bound text outside the spec |

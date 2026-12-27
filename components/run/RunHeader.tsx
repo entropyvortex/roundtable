@@ -5,14 +5,17 @@
 // ─────────────────────────────────────────────────────────────
 
 import { useState } from "react";
-import { Loader2, Plus, RotateCcw, Square } from "lucide-react";
-import { useArenaStore } from "@/lib/store";
+import { CornerDownRight, Loader2, Plus, RotateCcw, Square } from "lucide-react";
+import { runQuestionOf, useArenaStore } from "@/lib/store";
 import type { EngineType, SessionSnapshot } from "@/lib/types";
 import { effectiveRounds } from "@/lib/engine-rules";
 import { engineLabel } from "@/lib/score-label";
 import { formatCost, formatDuration } from "@/lib/format";
+import { followUpOffered } from "@/lib/run-blocker";
+import { turnNumber } from "@/lib/thread";
 import { Badge, Button, PersonaDot, cn } from "@/components/ui";
 import SessionMenu from "../SessionMenu";
+import { focusFollowUpBox } from "./navigation";
 
 export interface RunHeaderProps {
   /** Stop the running run (or sweep). */
@@ -119,7 +122,8 @@ export function describeRunStatus(s: RunStatusInput): RunStatus {
 const LONG_QUESTION = 160;
 
 export default function RunHeader({ onCancel, onNewRun, onRerun }: RunHeaderProps) {
-  const prompt = useArenaStore((s) => s.prompt);
+  // The question the run was asked; Setup's box may have changed since.
+  const prompt = useArenaStore(runQuestionOf);
   const participants = useArenaStore((s) => s.participants);
   // The shown run's options; Setup's only before anything has run.
   const options = useArenaStore((s) => s.runOptions ?? s.options);
@@ -138,6 +142,7 @@ export default function RunHeader({ onCancel, onNewRun, onRerun }: RunHeaderProp
   const runStartedAt = useArenaStore((s) => s.runStartedAt);
   const runEndedAt = useArenaStore((s) => s.runEndedAt);
   const costUSD = useArenaStore((s) => s.tokenTotal.estimatedCostUSD);
+  const thread = useArenaStore((s) => s.thread);
 
   const [expanded, setExpanded] = useState(false);
 
@@ -165,6 +170,8 @@ export default function RunHeader({ onCancel, onNewRun, onRerun }: RunHeaderProp
   const isLong = question.length > LONG_QUESTION;
   const canExport = !isRunning && roundCount > 0;
   const canRerun = prompt.trim().length > 0 && participants.length >= 2;
+  // The follow-up box is at the end of the run, below the brief.
+  const canFollowUp = followUpOffered({ finalScore, isRunning, sharedView, sweepActive });
 
   return (
     <header className="space-y-3 rounded-card border border-border bg-surface p-4 sm:p-5">
@@ -204,6 +211,16 @@ export default function RunHeader({ onCancel, onNewRun, onRerun }: RunHeaderProp
             </Button>
           )}
           {canExport && <SessionMenu />}
+          {canFollowUp && (
+            <Button
+              size="sm"
+              icon={<CornerDownRight className="h-4 w-4" />}
+              onClick={focusFollowUpBox}
+              title="Ask the panel a next question about this run"
+            >
+              Follow up
+            </Button>
+          )}
           {!sharedView && !isRunning && (
             <Button
               size="sm"
@@ -222,6 +239,9 @@ export default function RunHeader({ onCancel, onNewRun, onRerun }: RunHeaderProp
 
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <Badge tone="accent">{sweepActive ? "Engine sweep" : engineLabel(engine)}</Badge>
+        {thread.length > 0 && !sweepActive && (
+          <Badge tone="info">Follow-up · turn {turnNumber(thread)}</Badge>
+        )}
         {sharedView && <Badge tone="info">Shared run (read-only)</Badge>}
         {participants.length > 0 && (
           <ul aria-label="Panel" className="flex flex-wrap items-center gap-x-3 gap-y-1">
