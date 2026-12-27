@@ -65,6 +65,7 @@ const NUMBER = new Intl.NumberFormat("en-US");
 export default function FollowUp({ onFollowUp }: FollowUpProps) {
   const participants = useArenaStore((s) => s.participants);
   const availableModels = useArenaStore((s) => s.availableModels);
+  const outputProfiles = useArenaStore((s) => s.outputProfiles);
   const modelsLoading = useArenaStore((s) => s.modelsLoading);
   const options = useArenaStore((s) => s.options);
   const runEngine = useArenaStore((s) => s.runOptions?.engine ?? s.options.engine);
@@ -108,8 +109,8 @@ export default function FollowUp({ onFollowUp }: FollowUpProps) {
   const nextOptions = useMemo(() => optionsForEngine(options, engine), [options, engine]);
   const contextChars = handOver ? threadContextChars(handOver.thread) : 0;
   const estimate = useMemo(
-    () => estimateRun(participants, nextOptions, text.length + contextChars),
-    [participants, nextOptions, text.length, contextChars],
+    () => estimateRun(participants, nextOptions, text.length + contextChars, outputProfiles),
+    [participants, nextOptions, text.length, contextChars, outputProfiles],
   );
 
   if (!offered || !handOver) return null;

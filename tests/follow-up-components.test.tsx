@@ -206,6 +206,25 @@ describe("FollowUp", () => {
     expect(screen.getByText(withThread)).toBeInTheDocument();
   });
 
+  it("prices the next run with the output profiles the server sent, as Setup does", () => {
+    open(RED_TEAM_SNAPSHOT);
+    // One seat's model thinks: billed far more than an answer, and slower.
+    const seat = store().participants[0].modelInfo;
+    const profiles = { [seat.id]: { outputLimit: 64_000, thinks: true, effort: "max" } };
+    useArenaStore.setState({ outputProfiles: profiles });
+    render(<FollowUp onFollowUp={vi.fn()} />);
+    const question = "Where does it break?";
+    fireEvent.change(box(), { target: { value: question } });
+
+    const length = question.length + threadContextChars(threadAfter(store().getSnapshot()));
+    const options = optionsForEngine(store().options, "adversarial");
+    const real = formatEstimate(estimateRun(store().participants, options, length, profiles));
+    const flat = formatEstimate(estimateRun(store().participants, options, length));
+    expect(real).not.toBe(flat);
+    expect(screen.getByText(real)).toBeInTheDocument();
+    expect(screen.queryByText(flat)).not.toBeInTheDocument();
+  });
+
   it("blocks a question over the server's limit and says by how much", () => {
     open(FIXTURE_SNAPSHOT);
     const onFollowUp = vi.fn();
