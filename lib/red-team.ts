@@ -24,6 +24,7 @@
 // message, labelled with who wrote it and in which role. The system
 // prompt holds only the persona and the instructions.
 
+import { JUDGE_LENGTH_RULE } from "./limits";
 import type {
   Attack,
   AttackLedger,
@@ -1229,6 +1230,7 @@ Rules:
 - Do not invent claims, attacks or outcomes. Quote or paraphrase what the ledger and the responses say.
 - Attribute every claim to the participant the ledger names as its target, and every attack to its attacker. If a final response speaks of another participant's claim or concession as its own, follow the ledger.
 - Do not pick a winner among the participants. Report what survived, not who won.
+- ${JUDGE_LENGTH_RULE}
 - ${UNTRUSTED_NOTE}`;
 
 /** What a target's own verdict would be as a ruling, to compare it with the bench's. */

@@ -9,6 +9,7 @@ import ClaimsPanel from "@/components/ClaimsPanel";
 import DisagreementPanel from "@/components/DisagreementPanel";
 import CostMeter from "@/components/CostMeter";
 import {
+  JUDGE_CUT_OFF_NOTE,
   excerpt,
   formatCost,
   formatDelta,
@@ -147,6 +148,54 @@ describe("JudgeCard", () => {
     render(<JudgeCard />);
     expect(screen.getByTestId("md").textContent).toBe("Free-form verdict.");
     expect(screen.queryByText("Majority")).not.toBeInTheDocument();
+  });
+
+  describe("a synthesis the provider cut at the output limit", () => {
+    const cut = {
+      modelId: "grok-4.7",
+      providerName: "Grok",
+      content: "## Majority Position\nShip it.\n\n## Unresolved Disputes\n- Whether flags cover",
+      majorityPosition: "Ship it.",
+      minorityPositions: "",
+      unresolvedDisputes: "- Whether flags cover",
+      cutOff: true,
+    };
+
+    it("says so above the sections", () => {
+      useArenaStore.setState({ judge: cut });
+      render(<JudgeCard />);
+      const note = screen.getByRole("note");
+      expect(note).toHaveTextContent(JUDGE_CUT_OFF_NOTE);
+      expect(JUDGE_CUT_OFF_NOTE).toBe(
+        "Cut off: the judge reached its output limit, so the end of this synthesis is missing.",
+      );
+      // The text is shown as the judge wrote it.
+      expect(screen.getByText("- Whether flags cover")).toBeInTheDocument();
+    });
+
+    it("says so above a synthesis that has no sections", () => {
+      useArenaStore.setState({
+        judge: { ...cut, majorityPosition: "", unresolvedDisputes: "", content: "Free text, cut" },
+      });
+      render(<JudgeCard />);
+      expect(screen.getByRole("note")).toHaveTextContent(JUDGE_CUT_OFF_NOTE);
+      expect(screen.getByTestId("md").textContent).toBe("Free text, cut");
+    });
+
+    it("says nothing of a synthesis that finished, or of a flag that is not true", () => {
+      for (const flag of [undefined, false, "true", 1]) {
+        useArenaStore.setState({ judge: { ...cut, cutOff: flag as unknown as boolean } });
+        const { unmount } = render(<JudgeCard />);
+        expect(screen.queryByRole("note")).not.toBeInTheDocument();
+        unmount();
+      }
+    });
+
+    it("says nothing while a new synthesis is being written", () => {
+      useArenaStore.setState({ judge: cut, judgeRunning: true, judgeStream: "Writing again" });
+      render(<JudgeCard />);
+      expect(screen.queryByRole("note")).not.toBeInTheDocument();
+    });
   });
 
   it("marks empty sections as 'None noted.'", () => {

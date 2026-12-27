@@ -21,6 +21,8 @@ vi.mock("@ai-sdk/openai", () => ({
 type Behaviour = {
   chunks?: string[];
   usage?: unknown;
+  /** Why the stream ended, as the SDK hands it over: a promise. Left out when undefined. */
+  finishReason?: unknown;
   onError?: unknown;
   throwInStream?: unknown;
 };
@@ -38,6 +40,7 @@ vi.mock("ai", () => ({
           if (behaviour.throwInStream) throw behaviour.throwInStream;
         })(),
         ...(behaviour.usage === undefined ? {} : { usage: Promise.resolve(behaviour.usage) }),
+        ...(behaviour.finishReason === undefined ? {} : { finishReason: behaviour.finishReason }),
       };
     },
   ),
@@ -107,6 +110,40 @@ describe("createVercelCaller — ModelCaller over the Vercel AI SDK", () => {
       temperature: 0.4,
       maxOutputTokens: 321,
     });
+  });
+
+  it("marks an answer the provider stopped at the output limit, and keeps its text", async () => {
+    const usage = { inputTokens: 7, outputTokens: 3 };
+    behaviour = { chunks: ["Half a sen"], usage, finishReason: Promise.resolve("length") };
+    expect(await createVercelCaller(() => "prov:m")(req())).toEqual({
+      content: "Half a sen",
+      usage: { inputTokens: 7, outputTokens: 3, totalTokens: 10 },
+      cutOff: true,
+    });
+    // An SDK that hands over the reason itself, not a promise of it.
+    behaviour = { chunks: ["Half a sen"], usage, finishReason: "length" };
+    expect((await createVercelCaller(() => "prov:m")(req())).cutOff).toBe(true);
+  });
+
+  it("does not mark an answer that ended any other way, or whose ending is unknown", async () => {
+    const usage = { inputTokens: 7, outputTokens: 3 };
+    const failed = Promise.reject(new Error("no finish reason"));
+    failed.catch(() => undefined);
+    const endings: unknown[] = [
+      undefined,
+      Promise.resolve("stop"),
+      Promise.resolve("content-filter"),
+      Promise.resolve("other"),
+      Promise.resolve(undefined),
+      Promise.resolve("LENGTH"),
+      failed,
+    ];
+    for (const finishReason of endings) {
+      behaviour = { chunks: ["Whole."], usage, finishReason };
+      const out = await createVercelCaller(() => "prov:m")(req());
+      expect(out.content).toBe("Whole.");
+      expect(out).not.toHaveProperty("cutOff");
+    }
   });
 
   it("accepts legacy promptTokens/completionTokens usage", async () => {

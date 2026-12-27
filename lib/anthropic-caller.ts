@@ -23,8 +23,8 @@
 // model from the one on its card would mislead the reader.
 
 import Anthropic from "@anthropic-ai/sdk";
-import type { ModelCallRequest, ModelCallResponse } from "ai-consensus-core";
-import type { ResolvedModel } from "./types";
+import type { ModelCallRequest } from "ai-consensus-core";
+import type { CallResult, ResolvedModel } from "./types";
 
 /**
  * Output limit for a model that thinks, unless the provider entry sets
@@ -224,10 +224,7 @@ function describeFailure(err: unknown): string {
 }
 
 /** One call to a Claude model: streams the answer's text, returns it with the usage. */
-export async function callClaude(
-  model: ResolvedModel,
-  req: ModelCallRequest,
-): Promise<ModelCallResponse> {
+export async function callClaude(model: ResolvedModel, req: ModelCallRequest): Promise<CallResult> {
   const baseURL = anthropicBaseUrl(model.baseUrl);
   const client = new Anthropic({ apiKey: model.apiKey, baseURL, timeout: CLAUDE_TIMEOUT_MS });
   const params = buildClaudeRequest(model, await modelFacts(client, baseURL, model.modelId), req);
@@ -271,5 +268,7 @@ export async function callClaude(
   return {
     content,
     usage: { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens },
+    // The limit was reached after the answer began: what there is of it is kept.
+    ...(final.stop_reason === "max_tokens" ? { cutOff: true } : {}),
   };
 }

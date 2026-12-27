@@ -65,7 +65,7 @@ import type {
   TokenUsage,
 } from "./types";
 import { createVercelCaller } from "./core-caller";
-import { ENGINE_MAX_OUTPUT_TOKENS } from "./limits";
+import { ENGINE_MAX_OUTPUT_TOKENS, JUDGE_LENGTH_RULE } from "./limits";
 import { findResolvedModel } from "./providers";
 import { JUDGE_PERSONA } from "./personas";
 import { addUsage, estimateCost, ZERO_USAGE } from "./pricing";
@@ -365,12 +365,15 @@ async function runJudge(
   const system = brief
     ? brief.system
     : buildJudgeSystemPrompt({
-        judgeSystemPrompt: JUDGE_PERSONA.systemPrompt,
+        // The persona's prompt ends with its list of rules; the length rule joins it.
+        judgeSystemPrompt: `${JUDGE_PERSONA.systemPrompt}\n- ${JUDGE_LENGTH_RULE}`,
         question: userPrompt,
       });
 
   let content = "";
   let usage: TokenUsage | undefined;
+  // True when the provider stopped the synthesis at the output limit.
+  let cutOff = false;
 
   try {
     const caller = createVercelCaller(() => judgeModelId);
@@ -390,6 +393,7 @@ async function runJudge(
       },
     });
     content = result.content;
+    cutOff = result.cutOff === true;
     usage = withCost(resolved.modelId, result.usage);
   } catch (err) {
     if (isAbortError(err)) throw err;
@@ -407,6 +411,7 @@ async function runJudge(
     minorityPositions: extractJudgeSection(content, "Minority Positions"),
     unresolvedDisputes: extractJudgeSection(content, "Unresolved Disputes"),
     ...(brief ? { stressVerdict: extractJudgeSection(content, "Stress Test Verdict") } : {}),
+    ...(cutOff ? { cutOff: true } : {}),
     usage,
   };
   emit({ type: "judge-end", result });
